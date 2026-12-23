@@ -1,0 +1,16 @@
+.{
+    .name = .zaid,
+    .fingerprint = 0x92334b5cda009d80,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .vaxis = .{
+            .path = "vendor/vaxis",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

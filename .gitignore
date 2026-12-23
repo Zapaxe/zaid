@@ -1,0 +1,10 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+
+__pycache__/
+
+uploads/
+
+*.tmp
+.DS_Store
