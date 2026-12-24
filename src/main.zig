@@ -118,6 +118,7 @@ test {
     _ = @import("markdown.zig");
     _ = @import("config.zig");
     _ = @import("sessions.zig");
+    _ = @import("skills.zig");
     _ = @import("provider.zig");
     _ = @import("tools.zig");
     _ = agent;

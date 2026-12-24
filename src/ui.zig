@@ -6,6 +6,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const config = @import("config.zig");
 const markdown = @import("markdown.zig");
+const skills = @import("skills.zig");
 
 pub const SelSpan = struct { start: usize, end: usize };
 
@@ -49,7 +50,7 @@ pub fn swidth(s: []const u8, method: vaxis.gwidth.Method) usize {
     return @intCast(vaxis.gwidth.gwidth(s, method));
 }
 
-pub const commands = [_][]const u8{ "/connect", "/models", "/strength", "/context", "/policy", "/plan", "/compact", "/sessions", "/new", "/exit" };
+pub const commands = [_][]const u8{ "/connect", "/models", "/strength", "/context", "/policy", "/plan", "/compact", "/sessions", "/skill", "/skill-install", "/new", "/exit" };
 
 // ---------------------------------------------------------------------------
 // Layout types
@@ -100,7 +101,7 @@ pub const VLine = struct {
     };
 };
 
-pub const PopupKind = enum { connect_provider, connect_field, connect_busy, models, strength, context, sessions, approval, permissions, question, autocomplete };
+pub const PopupKind = enum { connect_provider, connect_field, connect_busy, models, strength, context, sessions, approval, permissions, question, skills, skill_install, autocomplete };
 
 pub const PopupGeom = struct {
     kind: PopupKind,
@@ -112,6 +113,7 @@ pub const PopupGeom = struct {
     list_h: u16 = 0,
     first: usize = 0,
     count: usize = 0,
+    field_off: usize = 0,
 };
 
 pub const Layout = struct {
@@ -367,7 +369,8 @@ fn toolCategory(name: []const u8) ToolCategory {
     if (std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "list_dir") or
         std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "grep") or
         std.mem.eql(u8, name, "webfetch") or std.mem.eql(u8, name, "shell") or
-        std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "execute")) return .explore;
+        std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "execute") or
+        std.mem.eql(u8, name, "skill")) return .explore;
     if (std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "move_file") or
         std.mem.eql(u8, name, "make_dir")) return .edit;
     if (std.mem.eql(u8, name, "ask_user")) return .ask_user;
@@ -484,6 +487,13 @@ fn toolArgSummary(a: std.mem.Allocator, name: []const u8, args: []const u8) ![]c
             }
         }
         return "question";
+    }
+    if (std.mem.eql(u8, name, "skill")) {
+        if (jsonFieldForTool(obj, &.{"name"})) |n| {
+            const t = std.mem.trim(u8, n, " \t\r\n");
+            if (t.len > 0) return t;
+        }
+        return "list skills";
     }
     if (std.mem.eql(u8, name, "propose_plan")) {
         if (jsonFieldForTool(obj, &.{"plan"})) |plan| {
@@ -682,6 +692,11 @@ fn deriveToolMeta(a: std.mem.Allocator, name: []const u8, args: []const u8, outp
         return .{};
     }
     if (std.mem.eql(u8, name, "write_file")) return .{ .text = try writeBytesMeta(a, output) };
+    if (std.mem.eql(u8, name, "skill")) {
+        if (std.mem.startsWith(u8, output, "Skill:")) return .{ .text = "loaded" };
+        if (std.mem.startsWith(u8, output, "Available skills") or std.mem.startsWith(u8, output, "No skills are installed")) return .{ .text = "listed" };
+        return .{};
+    }
     if (std.mem.eql(u8, name, "update_state")) return .{ .text = "updated" };
     if (std.mem.eql(u8, name, "ask_user")) return .{ .text = askUserMeta(output) };
     return .{};
@@ -1081,6 +1096,23 @@ pub fn build(app: anytype, gpa: std.mem.Allocator, width: u16, height: u16, meth
                 ph = @min(desired, avail);
                 if (ph < 6) ph = @min(@as(u16, 6), avail);
             },
+            .skills => {
+                pw = @min(popup_w_max, 64);
+                kind = .skills;
+                const avail: u16 = if (lay.transcript_h > 2) lay.transcript_h - 2 else 4;
+                const rows_want: usize = if (popup.skills.items.len == 0) 2 else popup.skills.items.len;
+                const want: u16 = @intCast(@min(@as(usize, 12), 4 + rows_want));
+                ph = @min(want, avail);
+                if (ph < 6) ph = @min(@as(u16, 6), avail);
+            },
+            .skill_install => {
+                pw = @min(popup_w_max, 68);
+                kind = .skill_install;
+                const avail: u16 = if (lay.transcript_h > 2) lay.transcript_h - 2 else 4;
+                const want: u16 = @intCast(5 + skills.curated.len);
+                ph = @min(want, avail);
+                if (ph < 6) ph = @min(@as(u16, 6), avail);
+            },
         }
         if (pw < 6) pw = @intCast(@max(screen_w, 1));
         const px: u16 = if (width > pw) @intCast(@min((width - pw) / 2, std.math.maxInt(u16))) else 0;
@@ -1186,6 +1218,26 @@ pub fn build(app: anytype, gpa: std.mem.Allocator, width: u16, height: u16, meth
                         lay.popup_cursor = .{ .x = @intCast(x), .y = row };
                     }
                 }
+            },
+            .skills => {
+                pg.list_y = py + 2;
+                pg.list_h = @intCast(satSub(ph, 4));
+                pg.count = popup.skills.items.len;
+                const sel = @min(popup.skills.selected, pg.count -| 1);
+                if (pg.list_h > 0 and sel >= pg.list_h) pg.first = sel - pg.list_h + 1;
+            },
+            .skill_install => {
+                pg.list_y = py + 4;
+                pg.list_h = @intCast(satSub(ph, 6));
+                pg.count = skills.curated.len;
+                const sel = @min(popup.skill_install.selected, pg.count -| 1);
+                if (pg.list_h > 0 and sel >= pg.list_h) pg.first = sel - pg.list_h + 1;
+                const ti = popup.skill_install.input;
+                const pos = cursorPos(ti.buf.items, ti.cursor, method);
+                const field_w: usize = if (pw >= 6) pw - 4 else 1;
+                pg.field_off = satSub(pos.col, field_w -| 1);
+                const cx: u16 = @intCast(@min(@as(usize, px + 2) + (pos.col - pg.field_off), screen_w - 1));
+                lay.popup_cursor = .{ .x = cx, .y = py + 2 };
             },
             .autocomplete => {},
         }
@@ -2218,6 +2270,74 @@ fn drawPopup(app: anytype, lay: *Layout, win: vaxis.Window, popup: anytype, g: P
                     "↑↓ select · Enter confirm · Esc cancel";
                 putHint(win, inner_x, g.y + g.h - 2, inner_w, hint, method);
             }
+        },
+        .skills => |s| {
+            putStr(win, inner_x, g.y + 1, inner_w, "Skills", bold_style);
+            if (s.items.len == 0) {
+                putStr(win, inner_x, g.list_y, inner_w, "No skills installed", muted_style);
+                if (g.list_y + 1 < g.y + g.h - 2) putStr(win, inner_x, g.list_y + 1, inner_w, "Use /skill-install to add one", muted_style);
+            } else {
+                var row: u16 = 0;
+                while (row < g.list_h) : (row += 1) {
+                    const idx = g.first + row;
+                    if (idx >= s.items.len) break;
+                    const item = s.items[idx];
+                    const y = g.list_y + row;
+                    const selected = idx == s.selected;
+                    if (selected) fillRow(win, g.x + 1, y, g.w - 2, sel_style);
+                    const st_name: vaxis.Cell.Style = if (selected) sel_accent_style else accent_bold_style;
+                    putStr(win, inner_x, y, inner_w, item.name, st_name);
+                    const name_w: usize = swidth(item.name, method);
+                    const gap: usize = 2;
+                    if (@as(usize, inner_w) > name_w + gap) {
+                        const dx: u16 = inner_x + @as(u16, @intCast(name_w + gap));
+                        const dw: u16 = inner_w - @as(u16, @intCast(name_w + gap));
+                        putStr(win, dx, y, dw, item.description, if (selected) sel_muted_style else muted_style);
+                    }
+                }
+            }
+            if (g.y + g.h >= 2) putHint(win, inner_x, g.y + g.h - 2, inner_w, "↑↓ select · Enter link to prompt · Esc close", method);
+        },
+        .skill_install => |st| {
+            putStr(win, inner_x, g.y + 1, inner_w, "Install a skill", bold_style);
+            const value = st.input.buf.items;
+            if (value.len == 0) {
+                putStr(win, inner_x, g.y + 2, inner_w, "Paste a skill link or local path…", muted_style);
+            } else {
+                var shown = value;
+                const off = g.field_off;
+                if (off > 0) {
+                    var col: usize = 0;
+                    var it = vaxis.unicode.graphemeIterator(value);
+                    while (it.next()) |gr| {
+                        const w = swidth(gr.bytes(value), method);
+                        if (col >= off) {
+                            shown = value[gr.start..];
+                            break;
+                        }
+                        col += w;
+                    }
+                }
+                putStr(win, inner_x, g.y + 2, inner_w, shown, base_style);
+            }
+            if (st.error_msg) |msg| {
+                putStr(win, inner_x, g.y + 3, inner_w, msg, error_bold_style);
+            } else {
+                putStr(win, inner_x, g.y + 3, inner_w, "Curated skills:", muted_style);
+            }
+            const list = skills.curated;
+            var row: u16 = 0;
+            while (row < g.list_h) : (row += 1) {
+                const idx = g.first + row;
+                if (idx >= list.len) break;
+                const y = g.list_y + row;
+                const selected = idx == st.selected;
+                if (selected) fillRow(win, g.x + 1, y, g.w - 2, sel_style);
+                const item = list[idx];
+                const label = std.fmt.allocPrint(arena, "{s}  {s}", .{ item.name, item.description }) catch item.name;
+                putStr(win, inner_x, y, inner_w, label, if (selected) sel_style else base_style);
+            }
+            if (g.y + g.h >= 2) putHint(win, inner_x, g.y + g.h - 2, inner_w, "Enter install · ↑↓ curated · Esc close", method);
         },
     }
 

@@ -1,12 +1,14 @@
 //! Tools the model can call: file tools (read_file, write_file, move_file,
 //! list_dir, make_dir), search (glob, grep), command execution (shell/bash),
-//! Code Mode JavaScript (execute), and URL fetching (webfetch). Every tool is
-//! executed synchronously on the UI thread after the user approves it; paths
-//! are resolved relative to the session's working directory.
-//! `declarations_json` is the OpenAI `tools` array sent with chat requests.
+//! Code Mode JavaScript (execute), URL fetching (webfetch), and reusable
+//! skills (skill). Every tool is executed synchronously on the UI thread after
+//! the user approves it; paths are resolved relative to the session's working
+//! directory. `declarations_json` is the OpenAI `tools` array sent with chat
+//! requests.
 
 const std = @import("std");
 const Io = std.Io;
+const skills = @import("skills.zig");
 
 pub const declarations_json =
     \\[
@@ -176,6 +178,19 @@ pub const declarations_json =
     \\          "timeout": {"type": "integer", "description": "Timeout in seconds (optional, default 30, max 120)"}
     \\        },
     \\        "required": ["url"]
+    \\      }
+    \\    }
+    \\  },
+    \\  {
+    \\    "type": "function",
+    \\    "function": {
+    \\      "name": "skill",
+    \\      "description": "Load a reusable skill's instructions by name, or list installed skills when name is omitted. Skills contain task-specific guidance the user installed; follow the loaded skill's instructions for the current task.",
+    \\      "parameters": {
+    \\        "type": "object",
+    \\        "properties": {
+    \\          "name": {"type": "string", "description": "Skill name to load (optional; omit to list available skills)"}
+    \\        }
     \\      }
     \\    }
     \\  },
@@ -414,6 +429,19 @@ pub fn executeWithEnv(
     name: []const u8,
     arguments: []const u8,
 ) Result {
+    return executeWithEnvAndSkills(gpa, io, env, cwd, null, name, arguments);
+}
+
+/// Like `executeWithEnv`, but also exposes installed skills from `skills_dir`.
+pub fn executeWithEnvAndSkills(
+    gpa: std.mem.Allocator,
+    io: Io,
+    env: ?*const std.process.Environ.Map,
+    cwd: []const u8,
+    skills_dir: ?[]const u8,
+    name: []const u8,
+    arguments: []const u8,
+) Result {
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments, .{}) catch {
         return failFmt(gpa, "Error: invalid JSON arguments for {s}", .{name});
     };
@@ -429,12 +457,57 @@ pub fn executeWithEnv(
     if (std.mem.eql(u8, name, "glob")) return globTool(gpa, io, cwd, obj);
     if (std.mem.eql(u8, name, "grep")) return grepTool(gpa, io, env, cwd, obj);
     if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) return shellTool(gpa, io, env, cwd, obj);
-    if (std.mem.eql(u8, name, "execute")) return executeTool(gpa, io, env, cwd, obj);
+    if (std.mem.eql(u8, name, "execute")) return executeTool(gpa, io, env, cwd, skills_dir, obj);
     if (std.mem.eql(u8, name, "webfetch")) return webFetchTool(gpa, io, env, cwd, obj);
+    if (std.mem.eql(u8, name, "skill")) return skillTool(gpa, io, skills_dir, obj);
     if (std.mem.eql(u8, name, "permissions")) return permissionsTool(gpa, obj);
     if (std.mem.eql(u8, name, "ask_user")) return askUserTool(gpa, obj);
     if (std.mem.eql(u8, name, "propose_plan")) return proposePlanTool(gpa, obj);
     return failFmt(gpa, "Error: unknown tool \"{s}\"", .{name});
+}
+
+fn skillTool(
+    gpa: std.mem.Allocator,
+    io: Io,
+    skills_dir: ?[]const u8,
+    obj: std.json.ObjectMap,
+) Result {
+    const dir = skills_dir orelse return failFmt(gpa, "Error: skills directory is not available", .{});
+    const raw_name = strArg(obj, "name");
+    const requested = if (raw_name) |r| std.mem.trim(u8, r, " \t\r\n") else "";
+
+    if (requested.len == 0) {
+        const items = skills.loadAll(io, gpa, dir) catch |err| {
+            return failFmt(gpa, "Error: could not list skills: {s}", .{errText(err)});
+        };
+        defer skills.freeSummaries(gpa, items);
+        const text = skills.listingText(gpa, items) catch return .{ .output = oom(), .ok = false };
+        return .{ .output = text, .ok = true };
+    }
+
+    if (!skills.isValidName(requested)) {
+        return failFmt(gpa, "Error: invalid skill name \"{s}\"", .{requested});
+    }
+    const loaded = skills.readSkill(io, gpa, dir, requested) catch |err| {
+        return failFmt(gpa, "Error: could not read skill \"{s}\": {s}", .{ requested, errText(err) });
+    };
+    if (loaded) |text| return .{ .output = text, .ok = true };
+
+    const items = skills.loadAll(io, gpa, dir) catch |err| {
+        return failFmt(gpa, "Error: skill \"{s}\" was not found: {s}", .{ requested, errText(err) });
+    };
+    defer skills.freeSummaries(gpa, items);
+    if (items.len == 0) {
+        return failFmt(gpa, "Error: skill \"{s}\" was not found. No skills are installed; the user can add one with /skill-install.", .{requested});
+    }
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.print("Error: skill \"{s}\" was not found. Available skills:", .{requested}) catch return .{ .output = oom(), .ok = false };
+    for (items) |s| {
+        w.print(" {s},", .{s.name}) catch return .{ .output = oom(), .ok = false };
+    }
+    return .{ .output = aw.toOwnedSlice() catch oom(), .ok = false };
 }
 
 pub const AskQuestion = struct {
@@ -1931,6 +2004,7 @@ fn webFetchTool(
 const code_tool_names = [_][]const u8{
     "read_file", "write_file", "move_file", "list_dir", "make_dir",
     "glob",      "grep",       "shell",     "bash",     "webfetch",
+    "skill",
 };
 
 fn isCodeModeTool(name: []const u8) bool {
@@ -2121,6 +2195,7 @@ fn executeTool(
     io: Io,
     env: ?*const std.process.Environ.Map,
     cwd: []const u8,
+    skills_dir: ?[]const u8,
     obj: std.json.ObjectMap,
 ) Result {
     const code = strArg(obj, "code") orelse return failFmt(gpa, "Error: execute needs a \"code\" string", .{});
@@ -2209,7 +2284,7 @@ fn executeTool(
                         break;
                     });
                 defer gpa.free(args_str);
-                res = executeWithEnv(gpa, io, env, cwd, tname, args_str);
+                res = executeWithEnvAndSkills(gpa, io, env, cwd, skills_dir, tname, args_str);
             }
             defer gpa.free(res.output);
             const resp = .{ .type = "tool_result", .id = id, .ok = res.ok, .output = res.output };
@@ -2299,16 +2374,96 @@ test "declarations_json is valid JSON with expected tools" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
     const arr = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 15), arr.len);
+    try std.testing.expectEqual(@as(usize, 16), arr.len);
     const expected = [_][]const u8{
-        "read_file", "write_file",   "move_file", "list_dir",     "make_dir",
-        "glob",      "grep",         "shell",     "bash",         "execute",
-        "webfetch",  "update_state", "ask_user",  "propose_plan", "permissions",
+        "read_file",   "write_file", "move_file",    "list_dir", "make_dir",
+        "glob",        "grep",       "shell",        "bash",     "execute",
+        "webfetch",    "skill",      "update_state", "ask_user", "propose_plan",
+        "permissions",
     };
     for (expected, 0..) |name, idx| {
         try std.testing.expectEqualStrings(name, arr[idx].object.get("function").?.object.get("name").?.string);
         const params = arr[idx].object.get("function").?.object.get("parameters").?;
         try std.testing.expect(params == .object);
+    }
+}
+
+test "skill tool lists and loads installed skills" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const cwd = buf[0..n];
+    const dir = try std.fs.path.join(gpa, &.{ cwd, "skills" });
+    defer gpa.free(dir);
+
+    // No skills directory yet: listing still succeeds with a hint.
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "skill", "{}");
+        defer gpa.free(r.output);
+        try std.testing.expect(r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "No skills are installed") != null);
+    }
+    // Missing skills_dir is an error, not a crash.
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, null, "skill", "{}");
+        defer gpa.free(r.output);
+        try std.testing.expect(!r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "skills directory") != null);
+    }
+
+    const text =
+        \\---
+        \\name: demo
+        \\description: Demo skill instructions
+        \\---
+        \\
+        \\Always answer with the secret word BANANA.
+        \\
+    ;
+    var out = skills.installFromText(io, gpa, dir, text, "ignored");
+    defer out.deinit(gpa);
+    switch (out) {
+        .installed => {},
+        .failed, .out_of_memory => return error.TestUnexpectedResult,
+    }
+
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "skill", "{}");
+        defer gpa.free(r.output);
+        try std.testing.expect(r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "demo") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "Demo skill instructions") != null);
+    }
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "skill", "{\"name\":\"demo\"}");
+        defer gpa.free(r.output);
+        try std.testing.expect(r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "Skill: demo") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "BANANA") != null);
+    }
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "skill", "{\"name\":\"missing\"}");
+        defer gpa.free(r.output);
+        try std.testing.expect(!r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "not found") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "demo") != null);
+    }
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "skill", "{\"name\":\"../evil\"}");
+        defer gpa.free(r.output);
+        try std.testing.expect(!r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "invalid skill name") != null);
+    }
+    // Skill tool is also reachable from Code Mode.
+    {
+        const r = executeWithEnvAndSkills(gpa, io, null, cwd, dir, "execute", "{\"code\":\"return await tools.call('skill', {name:'demo'});\"}");
+        defer gpa.free(r.output);
+        try std.testing.expect(r.ok);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "BANANA") != null);
     }
 }
 

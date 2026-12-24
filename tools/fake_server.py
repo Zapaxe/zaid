@@ -158,6 +158,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/skill.md":
+            body = (
+                "---\n"
+                "name: web-skill\n"
+                "description: Web skill for e2e checks.\n"
+                "---\n\n"
+                "# Web skill\n\n"
+                "WEB_SKILL_BODY_42 follow these steps.\n"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/missing":
             self._error(404, "not found")
         else:
@@ -211,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
         messages = body.get("messages") or []
         last = _content_text(messages[-1]) if messages else ""
         effort = body.get("reasoning_effort")
+        system_blob = "\n".join(
+            _content_text(m) for m in messages if m.get("role") == "system"
+        )
 
         compacting = _is_compaction(messages)
         tool_calls = []
@@ -249,6 +266,10 @@ class Handler(BaseHTTPRequestHandler):
         ]
         if len(user_texts) > 1:
             reply_parts.append(f"I remember earlier you said: \"{user_texts[0][:50]}\". ")
+        if "The user linked these skills" in system_blob:
+            reply_parts.append("Linked skill context active. ")
+            if "WEB_SKILL_BODY_42" in system_blob:
+                reply_parts.append("Skill instructions delivered. ")
         if "long" in last:
             reply_parts = [f"Line {i}: " + "word " * 8 + "\n" for i in range(1, 40)]
         if "markdown-demo" in last:
@@ -381,6 +402,15 @@ def _tool_calls_for(text):
     m = re.search(r"\bbash\s*::\s*(.+)", text, re.I | re.S)
     if m:
         return [("bash", {"command": m.group(1).strip()})]
+    m = re.search(r"\bskill-list\b", text, re.I)
+    if m:
+        return [("skill", {})]
+    m = re.search(r"\bskill\s*::\s*([A-Za-z0-9_-]+)", text, re.I)
+    if m:
+        return [("skill", {"name": m.group(1)})]
+    m = re.search(r"\buse\s+skill\s+([A-Za-z0-9_-]+)", text, re.I)
+    if m:
+        return [("skill", {"name": m.group(1)})]
     m = re.search(r"\bwebfetch\s+(\S+)(?:\s+(\S+))?", text, re.I)
     if m:
         args = {"url": m.group(1)}

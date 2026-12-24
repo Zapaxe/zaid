@@ -9,6 +9,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const config = @import("config.zig");
 const sessions = @import("sessions.zig");
+const skills = @import("skills.zig");
 const provider = @import("provider.zig");
 const events = @import("events.zig");
 const agent = @import("agent.zig");
@@ -51,7 +52,7 @@ pub const ToolBlock = struct {
     /// Non-negative wall time spent executing the tool, in milliseconds.
     elapsed_ms: i64 = 0,
     /// For the first tool in a grouped run, whether the group is expanded.
-    group_open: bool = true,
+    group_open: bool = false,
 
     pub fn deinit(self: *ToolBlock, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
@@ -448,6 +449,33 @@ pub const SessionsState = struct {
     }
 };
 
+pub const SkillsState = struct {
+    items: []skills.Summary = &.{},
+    selected: usize = 0,
+
+    pub fn deinit(self: *SkillsState, gpa: std.mem.Allocator) void {
+        skills.freeSummaries(gpa, self.items);
+        self.* = undefined;
+    }
+};
+
+pub const SkillInstallState = struct {
+    input: TextInput = .{},
+    selected: usize = 0,
+    error_msg: ?[]u8 = null,
+
+    pub fn deinit(self: *SkillInstallState, gpa: std.mem.Allocator) void {
+        self.input.deinit(gpa);
+        if (self.error_msg) |m| gpa.free(m);
+        self.* = undefined;
+    }
+
+    pub fn clearError(self: *SkillInstallState, gpa: std.mem.Allocator) void {
+        if (self.error_msg) |m| gpa.free(m);
+        self.error_msg = null;
+    }
+};
+
 pub const ApprovalPolicy = enum {
     ask,
     read_only,
@@ -572,6 +600,8 @@ pub const Popup = union(enum) {
     approval: ApprovalState,
     permissions: PermissionsState,
     question: QuestionState,
+    skills: SkillsState,
+    skill_install: SkillInstallState,
 
     pub fn deinit(self: *Popup, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -583,6 +613,8 @@ pub const Popup = union(enum) {
             .approval => |*a| a.deinit(gpa),
             .permissions => |*p| p.deinit(gpa),
             .question => |*q| q.deinit(gpa),
+            .skills => |*s| s.deinit(gpa),
+            .skill_install => |*s| s.deinit(gpa),
         }
         self.* = undefined;
     }
@@ -648,6 +680,7 @@ pub const App = struct {
     cwd: []u8,
     config_path: []u8,
     data_dir: []u8,
+    skills_dir: []u8,
     dir_display: []u8,
     config: config.Config,
     demo: bool,
@@ -774,6 +807,8 @@ pub fn init(
     errdefer gpa.free(cfg_path);
     const data_dup = try gpa.dupe(u8, data_dir);
     errdefer gpa.free(data_dup);
+    const skills_dup = try std.fs.path.join(gpa, &.{ data_dir, "skills" });
+    errdefer gpa.free(skills_dup);
     const dir_disp = try displayDir(gpa, env, cwd);
     errdefer gpa.free(dir_disp);
 
@@ -787,6 +822,7 @@ pub fn init(
         .cwd = cwd_dup,
         .config_path = cfg_path,
         .data_dir = data_dup,
+        .skills_dir = skills_dup,
         .dir_display = dir_disp,
         .config = cfg,
         .demo = demo,
@@ -839,6 +875,7 @@ pub fn deinit(self: *App) void {
     self.gpa.free(self.cwd);
     self.gpa.free(self.config_path);
     self.gpa.free(self.data_dir);
+    self.gpa.free(self.skills_dir);
     self.gpa.free(self.dir_display);
     if (self.session_id.len > 0) self.gpa.free(self.session_id);
 }
@@ -1384,11 +1421,15 @@ fn submit(self: *App, loop: anytype) void {
             newSession(self);
         } else if (std.mem.eql(u8, token, "/plan")) {
             togglePlan(self);
+        } else if (std.mem.eql(u8, token, "/skill")) {
+            openSkills(self);
+        } else if (std.mem.eql(u8, token, "/skill-install")) {
+            openSkillInstall(self);
         } else if (std.mem.eql(u8, token, "/policy")) {
             const arg = std.mem.trim(u8, trimmed[end..], " \t\r\n");
             policyCommand(self, arg);
         } else {
-            addErrorFmt(self, "Unknown command: {s}. Try /connect, /models, /strength, /context, /compact, /sessions, /plan, /policy, /new or /exit.", .{token});
+            addErrorFmt(self, "Unknown command: {s}. Try /connect, /models, /strength, /context, /compact, /sessions, /skill, /skill-install, /plan, /policy, /new or /exit.", .{token});
         }
         self.input.clear();
         self.auto_selected = 0;
@@ -1417,6 +1458,10 @@ fn runCommand(self: *App, cmd: []const u8, loop: anytype) void {
         newSession(self);
     } else if (std.mem.eql(u8, cmd, "/plan")) {
         togglePlan(self);
+    } else if (std.mem.eql(u8, cmd, "/skill")) {
+        openSkills(self);
+    } else if (std.mem.eql(u8, cmd, "/skill-install")) {
+        openSkillInstall(self);
     } else if (std.mem.eql(u8, cmd, "/policy")) {
         policyCommand(self, "");
     }
@@ -1527,7 +1572,9 @@ fn sendMessage(self: *App, loop: anytype) void {
 const static_system_prompt =
     "You are Zaid, a coding agent running in a terminal. " ++
     "Inspect files before changing them, keep changes focused, and be concise and accurate. " ++
-    "Use the available tools to read, search, edit, and run commands in the working directory.";
+    "Use the available tools to read, search, edit, and run commands in the working directory. " ++
+    "When the user links a skill with @skill:<name>, follow that skill's instructions; " ++
+    "you can list or load installed skills with the skill tool.";
 
 /// Keep this many most recent tool call/result pairs verbatim before pruning.
 const prune_keep_tool_pairs: usize = 5;
@@ -1802,7 +1849,93 @@ fn buildHistory(self: *App, a: std.mem.Allocator) ![]provider.ChatMessage {
             try msgs.append(a, .{ .role = "system", .content = block });
         }
     }
+
+    if (try buildSkillsContext(self, a)) |block| {
+        var insert_at: ?usize = null;
+        var i = msgs.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, msgs.items[i].role, "user")) {
+                insert_at = i;
+                break;
+            }
+        }
+        if (insert_at) |pos| {
+            try msgs.insert(a, pos, .{ .role = "system", .content = block });
+        } else {
+            try msgs.append(a, .{ .role = "system", .content = block });
+        }
+    }
     return msgs.items;
+}
+
+fn latestUserContent(self: *const App) ?[]const u8 {
+    var i = self.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        switch (self.entries.items[i]) {
+            .user => |m| return m.content.items,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Extract `@skill:<name>` names from the latest user message (deduplicated).
+fn collectLinkedSkillNames(a: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    const prefix = "@skill:";
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, prefix)) |idx| {
+        var end = idx + prefix.len;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '-' or text[end] == '_')) end += 1;
+        const name = text[idx + prefix.len .. end];
+        pos = @max(end, idx + prefix.len);
+        if (!skills.isValidName(name)) continue;
+        var dup = false;
+        for (names.items) |seen| {
+            if (std.mem.eql(u8, seen, name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try names.append(a, name);
+    }
+    return names.toOwnedSlice(a);
+}
+
+fn buildSkillsContext(self: *const App, a: std.mem.Allocator) !?[]u8 {
+    const linked = if (latestUserContent(self)) |text|
+        try collectLinkedSkillNames(a, text)
+    else
+        &.{};
+
+    // `loadAll` returns an empty static slice when no skills are installed.
+    const installed = skills.loadAll(self.io, a, self.skills_dir) catch &.{};
+    if (installed.len == 0 and linked.len == 0) return null;
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    if (installed.len > 0) {
+        try w.writeAll("Available skills (use the skill tool by name to load one when relevant):\n");
+        for (installed) |s| {
+            try w.print("- {s}: {s}\n", .{ s.name, s.description });
+        }
+    }
+    if (linked.len > 0) {
+        try w.writeAll("The user linked these skills to their message; follow their instructions for this task:\n\n");
+        for (linked) |name| {
+            if (skills.readSkill(self.io, a, self.skills_dir, name) catch null) |instructions| {
+                try w.writeAll(instructions);
+                try w.writeAll("\n");
+            } else {
+                try w.print("Linked skill \"{s}\" is not installed. Use the skill tool or /skill-install to find or add skills.\n", .{name});
+            }
+        }
+    }
+    return try aw.toOwnedSlice();
 }
 
 /// Append a fresh assistant placeholder and start a streaming request for the
@@ -2325,7 +2458,7 @@ fn isMutatingTool(name: []const u8) bool {
 fn isSafeReadTool(name: []const u8) bool {
     return std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "list_dir") or
         std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "grep") or
-        std.mem.eql(u8, name, "webfetch");
+        std.mem.eql(u8, name, "webfetch") or std.mem.eql(u8, name, "skill");
 }
 
 fn denyPendingWith(self: *App, entry: usize, tool: usize, text: []const u8, status: ToolStatus, loop: anytype) void {
@@ -2594,7 +2727,7 @@ fn executeBlock(self: *App, entry: usize, tool: usize, allow: bool, consume_once
         if (allow and !self.demo) {
             if (consume_once) consumeOnceForTool(self, name, args);
             const started_ms = nowMs(self.io);
-            const res = tools_mod.executeWithEnv(self.gpa, self.io, self.env, self.cwd, name, args);
+            const res = tools_mod.executeWithEnvAndSkills(self.gpa, self.io, self.env, self.cwd, self.skills_dir, name, args);
             const elapsed = nowMs(self.io) - started_ms;
             blk.elapsed_ms = if (elapsed > 0) elapsed else 0;
             const sanitized = sanitizeToolOutput(self.gpa, res.output) catch null;
@@ -3993,6 +4126,148 @@ fn sessionsKey(self: *App, s: *SessionsState, key: vaxis.Key) void {
     }
 }
 
+fn openSkills(self: *App) void {
+    closePopup(self);
+    clearSelection(self);
+    const items = skills.loadAll(self.io, self.gpa, self.skills_dir) catch {
+        addError(self, "Could not read installed skills.");
+        return;
+    };
+    self.popup = .{ .skills = .{ .items = items, .selected = 0 } };
+}
+
+fn skillsKey(self: *App, s: *SkillsState, key: vaxis.Key) void {
+    const count = s.items.len;
+    if (key.matches(vaxis.Key.up, .{})) {
+        if (count > 0) s.selected = if (s.selected == 0) count - 1 else s.selected - 1;
+        return;
+    }
+    if (key.matches(vaxis.Key.down, .{})) {
+        if (count > 0) s.selected = (s.selected + 1) % count;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_up, .{})) {
+        s.selected -|= 10;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_down, .{})) {
+        if (count > 0) s.selected = @min(s.selected + 10, count - 1);
+        return;
+    }
+    if (isEnter(key, false)) {
+        if (s.selected < count) chooseSkill(self, s.items[s.selected].name);
+    }
+}
+
+fn chooseSkill(self: *App, name: []const u8) void {
+    const dup = self.gpa.dupe(u8, name) catch return;
+    defer self.gpa.free(dup);
+    closePopup(self);
+    insertSkillLink(self, dup);
+}
+
+fn isSpaceChar(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Insert `@skill:<name>` at the prompt cursor, adding separating spaces so it
+/// reads as a standalone token.
+fn insertSkillLink(self: *App, name: []const u8) void {
+    const items = self.input.buf.items;
+    const at = @min(self.input.cursor, items.len);
+    const need_before = at > 0 and !isSpaceChar(items[at - 1]);
+    const need_after = at == items.len or !isSpaceChar(items[at]);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(self.gpa);
+    if (need_before) buf.append(self.gpa, ' ') catch return;
+    buf.appendSlice(self.gpa, "@skill:") catch return;
+    buf.appendSlice(self.gpa, name) catch return;
+    if (need_after) buf.append(self.gpa, ' ') catch return;
+    self.input.insert(self.gpa, buf.items) catch {
+        addError(self, "Out of memory");
+    };
+}
+
+fn openSkillInstall(self: *App) void {
+    closePopup(self);
+    clearSelection(self);
+    self.popup = .{ .skill_install = .{ .input = .{}, .selected = 0, .error_msg = null } };
+}
+
+fn setSkillInstallError(self: *App, st: *SkillInstallState, msg: []const u8) void {
+    const dup = self.gpa.dupe(u8, msg) catch {
+        st.clearError(self.gpa);
+        return;
+    };
+    st.clearError(self.gpa);
+    st.error_msg = dup;
+}
+
+fn finishSkillInstall(self: *App, st: *SkillInstallState, out: *skills.Outcome) void {
+    defer out.deinit(self.gpa);
+    switch (out.*) {
+        .installed => |msg| {
+            addNoticeFmt(self, "{s} Use /skill to link it to your prompt.", .{msg});
+            closePopup(self);
+        },
+        .failed => |msg| setSkillInstallError(self, st, msg),
+        .out_of_memory => setSkillInstallError(self, st, "Out of memory."),
+    }
+}
+
+fn installSkillSource(self: *App, st: *SkillInstallState, source: []const u8) void {
+    st.clearError(self.gpa);
+    var out = skills.installFromSource(self.io, self.gpa, self.env, self.cwd, self.skills_dir, source);
+    finishSkillInstall(self, st, &out);
+}
+
+fn installCuratedSkill(self: *App, st: *SkillInstallState, idx: usize) void {
+    if (idx >= skills.curated.len) return;
+    st.clearError(self.gpa);
+    const text = skills.curatedText(self.gpa, idx) catch {
+        setSkillInstallError(self, st, "Out of memory.");
+        return;
+    };
+    defer self.gpa.free(text);
+    var out = skills.installFromText(self.io, self.gpa, self.skills_dir, text, skills.curated[idx].name);
+    finishSkillInstall(self, st, &out);
+}
+
+fn skillInstallKey(self: *App, st: *SkillInstallState, key: vaxis.Key) void {
+    const count = skills.curated.len;
+    if (key.matches(vaxis.Key.up, .{})) {
+        if (count > 0) st.selected = if (st.selected == 0) count - 1 else st.selected - 1;
+        return;
+    }
+    if (key.matches(vaxis.Key.down, .{})) {
+        if (count > 0) st.selected = (st.selected + 1) % count;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_up, .{})) {
+        st.selected -|= 10;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_down, .{})) {
+        if (count > 0) st.selected = @min(st.selected + 10, count - 1);
+        return;
+    }
+    if (key.matches(vaxis.Key.tab, .{})) return;
+    if (isEnter(key, false)) {
+        const source = std.mem.trim(u8, st.input.buf.items, " \t\r\n");
+        if (source.len > 0) {
+            const copy = self.gpa.dupe(u8, source) catch return;
+            defer self.gpa.free(copy);
+            installSkillSource(self, st, copy);
+        } else {
+            installCuratedSkill(self, st, st.selected);
+        }
+        return;
+    }
+    if (editTextInput(self.gpa, &st.input, key, false)) {
+        st.clearError(self.gpa);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Popup routing, opening/closing
 // ---------------------------------------------------------------------------
@@ -4020,6 +4295,8 @@ fn closePopup(self: *App) void {
             .approval => {},
             .permissions => {},
             .question => {},
+            .skills => {},
+            .skill_install => {},
         }
         deinitPopup(self, p);
         self.popup = null;
@@ -4041,6 +4318,8 @@ fn popupKey(self: *App, key: vaxis.Key, loop: anytype) void {
             .approval => approvalKey(self, key, loop),
             .permissions => |*perm| permissionsKey(self, perm, key, loop),
             .question => |*q| questionKey(self, q, key, loop),
+            .skills => |*s| skillsKey(self, s, key),
+            .skill_install => |*st| skillInstallKey(self, st, key),
         }
     }
 }
@@ -4081,6 +4360,16 @@ fn popupWheel(self: *App, dir: i8) void {
                 } else {
                     q.selected = (q.selected + 1) % count;
                 }
+            },
+            .skills => |*s| {
+                const count = s.items.len;
+                if (count == 0) return;
+                if (dir < 0) s.selected -|= 1 else if (s.selected + 1 < count) s.selected += 1;
+            },
+            .skill_install => |*st| {
+                const count = skills.curated.len;
+                if (count == 0) return;
+                if (dir < 0) st.selected = if (st.selected == 0) count - 1 else st.selected - 1 else st.selected = (st.selected + 1) % count;
             },
         }
     }
@@ -4172,6 +4461,30 @@ fn popupClick(self: *App, col: i32, row: i32, loop: anytype) void {
                 } else {
                     q.selected = idx;
                     q.typing = false;
+                }
+            },
+            .skills => |*s| {
+                if (g.kind != .skills) return;
+                const idx_off = row - @as(i32, g.list_y);
+                if (idx_off < 0 or idx_off >= @as(i32, g.list_h)) return;
+                const idx = g.first + @as(usize, @intCast(idx_off));
+                if (idx >= s.items.len) return;
+                if (idx == s.selected) {
+                    chooseSkill(self, s.items[idx].name);
+                } else {
+                    s.selected = idx;
+                }
+            },
+            .skill_install => |*st| {
+                if (g.kind != .skill_install) return;
+                const idx_off = row - @as(i32, g.list_y);
+                if (idx_off < 0 or idx_off >= @as(i32, g.list_h)) return;
+                const idx = g.first + @as(usize, @intCast(idx_off));
+                if (idx >= skills.curated.len) return;
+                if (idx == st.selected) {
+                    installCuratedSkill(self, st, idx);
+                } else {
+                    st.selected = idx;
                 }
             },
         }
@@ -4323,6 +4636,11 @@ fn handlePaste(self: *App, text: []const u8) void {
                     q.custom.insertSanitized(self.gpa, text, false) catch return;
                     q.selected = q.current().options.items.len;
                     q.typing = true;
+                },
+                .skills => {},
+                .skill_install => |*st| {
+                    st.input.insertSanitized(self.gpa, text, false) catch return;
+                    st.clearError(self.gpa);
                 },
             }
         }
