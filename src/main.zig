@@ -33,10 +33,12 @@ pub fn main(init: std.process.Init) !void {
     const env = init.environ_map;
 
     var demo = false;
+    var skip_all_permissions = false;
     var args_it = std.process.Args.Iterator.init(init.minimal.args);
     _ = args_it.next();
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--demo")) demo = true;
+        if (std.mem.eql(u8, arg, "--skip-all-permissions")) skip_all_permissions = true;
     }
 
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -50,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
     const data_dir = try config.dataDir(gpa, env);
     defer gpa.free(data_dir);
 
-    var app = try app_mod.init(io, gpa, env, cwd, config_path, data_dir, demo);
+    var app = try app_mod.init(io, gpa, env, cwd, config_path, data_dir, demo, skip_all_permissions);
     defer app_mod.deinit(&app);
 
     var tty_buffer: [1024]u8 = undefined;
@@ -113,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("sse.zig");
+    _ = @import("markdown.zig");
     _ = @import("config.zig");
     _ = @import("sessions.zig");
     _ = @import("provider.zig");

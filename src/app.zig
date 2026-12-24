@@ -48,6 +48,8 @@ pub const ToolBlock = struct {
     output: []u8,
     status: ToolStatus = .done,
     expanded: bool = false,
+    /// For the first tool in a grouped run, whether the group is expanded.
+    group_open: bool = false,
 
     pub fn deinit(self: *ToolBlock, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
@@ -444,6 +446,33 @@ pub const SessionsState = struct {
     }
 };
 
+pub const ApprovalPolicy = enum {
+    ask,
+    read_only,
+    deny_all,
+    skip_all,
+
+    pub fn label(self: ApprovalPolicy) []const u8 {
+        return switch (self) {
+            .ask => "Ask",
+            .read_only => "Read-only",
+            .deny_all => "Deny all",
+            .skip_all => "Skip all permissions",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?ApprovalPolicy {
+        if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
+        if (std.ascii.eqlIgnoreCase(raw, "read-only") or std.ascii.eqlIgnoreCase(raw, "read_only") or
+            std.ascii.eqlIgnoreCase(raw, "readonly")) return .read_only;
+        if (std.ascii.eqlIgnoreCase(raw, "deny") or std.ascii.eqlIgnoreCase(raw, "deny-all") or
+            std.ascii.eqlIgnoreCase(raw, "deny_all") or std.ascii.eqlIgnoreCase(raw, "denyall")) return .deny_all;
+        if (std.ascii.eqlIgnoreCase(raw, "skip-all") or std.ascii.eqlIgnoreCase(raw, "skip_all") or
+            std.ascii.eqlIgnoreCase(raw, "skipall") or std.ascii.eqlIgnoreCase(raw, "skip")) return .skip_all;
+        return null;
+    }
+};
+
 pub const ApprovalState = struct {
     /// Entry index of the assistant message owning the pending tool block.
     entry: usize = 0,
@@ -451,10 +480,14 @@ pub const ApprovalState = struct {
     tool: usize = 0,
     name: []u8,
     args: []u8,
+    /// True when this is a propose_plan confirmation rather than a tool run.
+    is_plan: bool = false,
+    plan_text: ?[]u8 = null,
 
     pub fn deinit(self: *ApprovalState, gpa: std.mem.Allocator) void {
         gpa.free(self.name);
         gpa.free(self.args);
+        if (self.plan_text) |t| gpa.free(t);
         self.* = undefined;
     }
 };
@@ -486,18 +519,34 @@ pub const PermissionsState = struct {
 pub const QuestionState = struct {
     entry: usize = 0,
     tool: usize = 0,
-    question: []u8,
-    options: std.ArrayList([]u8) = .empty,
+    args: tools_mod.AskUserArgs = .{},
+    index: usize = 0,
+    answers: std.ArrayList(?[]u8) = .empty,
     selected: usize = 0,
+    /// Checkbox state for the active multi-select question.
+    checks: std.ArrayList(bool) = .empty,
     /// True while the user is typing a custom answer.
     typing: bool = false,
     custom: TextInput = .{},
+    custom_answer: ?[]u8 = null,
+
+    pub fn current(self: *QuestionState) *tools_mod.AskQuestion {
+        return &self.args.questions.items[self.index];
+    }
+
+    pub fn currentConst(self: *const QuestionState) *const tools_mod.AskQuestion {
+        return &self.args.questions.items[self.index];
+    }
 
     pub fn deinit(self: *QuestionState, gpa: std.mem.Allocator) void {
-        gpa.free(self.question);
-        for (self.options.items) |o| gpa.free(o);
-        self.options.deinit(gpa);
+        self.args.deinit(gpa);
+        for (self.answers.items) |a| {
+            if (a) |text| gpa.free(text);
+        }
+        self.answers.deinit(gpa);
+        self.checks.deinit(gpa);
         self.custom.deinit(gpa);
+        if (self.custom_answer) |a| gpa.free(a);
         self.* = undefined;
     }
 };
@@ -540,7 +589,7 @@ const demo_reasoning =
 const demo_answer =
     \\This is a demo response streamed from inside Zaid, so no provider is needed.
     \\
-    \\The transcript above shows a sample command block: phase 1 never runs real commands, it only renders tool output handed to it by the agent loop. Command output longer than two lines gets a "click to expand" hint, and clicking the block toggles it.
+    \\The transcript above shows compact tool rows: phase 1 never runs real commands, it only renders tool output handed to it by the agent loop. Click a row to reveal its details, and repeated tool calls of the same kind collapse into a single summary you can expand.
     \\
     \\Things to try: type another message, drag to select text (it copies on release), scroll with the wheel, or press Esc twice while this answer is still arriving to stop it and keep what is already there.
 ;
@@ -590,6 +639,10 @@ pub const App = struct {
     dir_display: []u8,
     config: config.Config,
     demo: bool,
+    /// Session-only approval policy (never persisted).
+    policy: ApprovalPolicy = .ask,
+    /// When true, mutating tools are blocked until a plan is approved.
+    plan_mode: bool = false,
 
     // Transcript and composer (read by ui.zig).
     entries: std.ArrayList(Entry) = .empty,
@@ -701,6 +754,7 @@ pub fn init(
     config_path: []const u8,
     data_dir: []const u8,
     demo: bool,
+    skip_all_permissions: bool,
 ) !App {
     const cwd_dup = try gpa.dupe(u8, cwd);
     errdefer gpa.free(cwd_dup);
@@ -724,6 +778,7 @@ pub fn init(
         .dir_display = dir_disp,
         .config = cfg,
         .demo = demo,
+        .policy = if (skip_all_permissions) .skip_all else .ask,
         .context_length = cfg.context_length,
     };
     self.session_id = try sessions.newSessionId(gpa, io);
@@ -1080,6 +1135,7 @@ fn resumeSession(self: *App, id: []const u8) void {
     self.follow = true;
     self.scroll_top = 0;
     self.just_compacted = false;
+    self.plan_mode = false;
     clearFolderLists(self);
     self.pinned.deinit(self.gpa);
     clearSelection(self);
@@ -1259,8 +1315,6 @@ fn submit(self: *App, loop: anytype) void {
         var end: usize = 0;
         while (end < trimmed.len and trimmed[end] != ' ' and trimmed[end] != '\t' and trimmed[end] != '\n') end += 1;
         const token = trimmed[0..end];
-        self.input.clear();
-        self.auto_selected = 0;
         if (std.mem.eql(u8, token, "/exit")) {
             quit(self);
         } else if (std.mem.eql(u8, token, "/connect")) {
@@ -1277,9 +1331,16 @@ fn submit(self: *App, loop: anytype) void {
             openSessions(self);
         } else if (std.mem.eql(u8, token, "/new")) {
             newSession(self);
+        } else if (std.mem.eql(u8, token, "/plan")) {
+            togglePlan(self);
+        } else if (std.mem.eql(u8, token, "/policy")) {
+            const arg = std.mem.trim(u8, trimmed[end..], " \t\r\n");
+            policyCommand(self, arg);
         } else {
-            addErrorFmt(self, "Unknown command: {s}. Try /connect, /models, /strength, /context, /compact, /sessions, /new or /exit.", .{token});
+            addErrorFmt(self, "Unknown command: {s}. Try /connect, /models, /strength, /context, /compact, /sessions, /plan, /policy, /new or /exit.", .{token});
         }
+        self.input.clear();
+        self.auto_selected = 0;
         return;
     }
 
@@ -1303,7 +1364,34 @@ fn runCommand(self: *App, cmd: []const u8, loop: anytype) void {
         openSessions(self);
     } else if (std.mem.eql(u8, cmd, "/new")) {
         newSession(self);
+    } else if (std.mem.eql(u8, cmd, "/plan")) {
+        togglePlan(self);
+    } else if (std.mem.eql(u8, cmd, "/policy")) {
+        policyCommand(self, "");
     }
+}
+
+fn togglePlan(self: *App) void {
+    self.plan_mode = !self.plan_mode;
+    if (self.plan_mode) {
+        addNotice(self, "Plan mode on: edit and command tools are blocked until you approve a proposed plan.");
+        addNotice(self, "Use propose_plan to present a plan, or /plan to turn plan mode off.");
+    } else {
+        addNotice(self, "Plan mode off: edits are allowed again.");
+    }
+}
+
+fn policyCommand(self: *App, arg: []const u8) void {
+    if (arg.len == 0) {
+        addNoticeFmt(self, "Approval policy: {s}. Use /policy ask, /policy read-only, /policy deny, or /policy skip-all.", .{self.policy.label()});
+        return;
+    }
+    const parsed = ApprovalPolicy.parse(arg) orelse {
+        addErrorFmt(self, "Unknown policy: {s}. Use ask, read-only, deny, or skip-all.", .{arg});
+        return;
+    };
+    self.policy = parsed;
+    addNoticeFmt(self, "Approval policy set to {s} for this session.", .{parsed.label()});
 }
 
 fn newSession(self: *App) void {
@@ -1327,6 +1415,7 @@ fn newSession(self: *App) void {
     self.strength_na = false;
     self.tools_unavailable = false;
     self.just_compacted = false;
+    self.plan_mode = false;
     clearFolderLists(self);
     self.pinned.deinit(self.gpa);
     self.follow = true;
@@ -1949,28 +2038,139 @@ fn canonicalizeAbsolute(self: *App, abs: []const u8) ![]u8 {
     return std.fs.path.join(self.gpa, &.{ canon_parent, base });
 }
 
+fn expandHomePath(self: *App, raw: []const u8) ![]u8 {
+    if (self.env.get("HOME")) |home| {
+        if (home.len > 0) {
+            if (std.mem.eql(u8, raw, "~")) return self.gpa.dupe(u8, home);
+            if (std.mem.startsWith(u8, raw, "~/")) return std.fs.path.join(self.gpa, &.{ home, raw[2..] });
+            if (std.mem.eql(u8, raw, "$HOME")) return self.gpa.dupe(u8, home);
+            if (std.mem.startsWith(u8, raw, "$HOME/")) return std.fs.path.join(self.gpa, &.{ home, raw[6..] });
+            if (std.mem.eql(u8, raw, "${HOME}")) return self.gpa.dupe(u8, home);
+            if (std.mem.startsWith(u8, raw, "${HOME}/")) return std.fs.path.join(self.gpa, &.{ home, raw[8..] });
+        }
+    }
+    return self.gpa.dupe(u8, raw);
+}
+
+fn isHarmlessDevicePath(path: []const u8) bool {
+    const names = [_][]const u8{
+        "/dev/null",   "/dev/zero", "/dev/stdin",  "/dev/stdout",
+        "/dev/stderr", "/dev/tty",  "/dev/random", "/dev/urandom",
+    };
+    for (names) |n| {
+        if (std.mem.eql(u8, path, n)) return true;
+    }
+    return std.mem.startsWith(u8, path, "/dev/fd/");
+}
+
+fn addOutsideFolderForResolved(self: *App, out: *std.ArrayList([]u8), canonical: []const u8, as_file: bool) !void {
+    if (isHarmlessDevicePath(canonical)) return;
+    const cwd_abs = try std.fs.path.resolve(self.gpa, &.{self.cwd});
+    defer self.gpa.free(cwd_abs);
+    if (folderCovers(cwd_abs, canonical)) return;
+    var folder: []const u8 = canonical;
+    if (as_file) {
+        var is_dir = false;
+        if (Io.Dir.cwd().statFile(self.io, canonical, .{})) |st| {
+            if (st.kind == .directory) is_dir = true;
+        } else |_| {}
+        if (!is_dir) folder = std.fs.path.dirname(canonical) orelse "/";
+    }
+    const dup = try self.gpa.dupe(u8, folder);
+    try appendFolderUnique(out, self.gpa, dup);
+}
+
 fn addRequestedFolder(self: *App, out: *std.ArrayList([]u8), raw: []const u8) !void {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return;
-    const abs = try std.fs.path.resolve(self.gpa, &.{ self.cwd, trimmed });
-    defer self.gpa.free(abs);
-    const canonical = try canonicalizeAbsolute(self, abs);
-    try appendFolderUnique(out, self.gpa, canonical);
-}
-
-fn addOutsideFolderForPath(self: *App, out: *std.ArrayList([]u8), raw: []const u8, as_file: bool) !void {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0) return;
-    const abs = try std.fs.path.resolve(self.gpa, &.{ self.cwd, trimmed });
+    const expanded = try expandHomePath(self, trimmed);
+    defer self.gpa.free(expanded);
+    const abs = try std.fs.path.resolve(self.gpa, &.{ self.cwd, expanded });
     defer self.gpa.free(abs);
     const canonical = try canonicalizeAbsolute(self, abs);
     defer self.gpa.free(canonical);
     const cwd_abs = try std.fs.path.resolve(self.gpa, &.{self.cwd});
     defer self.gpa.free(cwd_abs);
     if (folderCovers(cwd_abs, canonical)) return;
-    const folder = if (as_file) (std.fs.path.dirname(canonical) orelse "/") else canonical;
-    const dup = try self.gpa.dupe(u8, folder);
-    try appendFolderUnique(out, self.gpa, dup);
+    try appendFolderUnique(out, self.gpa, try self.gpa.dupe(u8, canonical));
+}
+
+fn addOutsideFolderForPath(self: *App, out: *std.ArrayList([]u8), raw: []const u8, as_file: bool) !void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const expanded = try expandHomePath(self, trimmed);
+    defer self.gpa.free(expanded);
+    const abs = try std.fs.path.resolve(self.gpa, &.{ self.cwd, expanded });
+    defer self.gpa.free(abs);
+    const canonical = try canonicalizeAbsolute(self, abs);
+    defer self.gpa.free(canonical);
+    try addOutsideFolderForResolved(self, out, canonical, as_file);
+}
+
+fn isTextPathBoundary(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r', '"', '\'', '`', ';', '|', '&', '<', '>', '(', ')', '{', '}', '[', ']', ',', '=', ':' => true,
+        else => false,
+    };
+}
+
+fn textPathStartsAt(text: []const u8, i: usize, code_mode: bool) bool {
+    const c = text[i];
+    if (c == '/') {
+        if (i >= 1 and text[i - 1] == ':') return false;
+        if (i + 1 < text.len) {
+            const next = text[i + 1];
+            if (next == '/') return false;
+            if (code_mode and next == '*') return false;
+        }
+        return true;
+    }
+    if (c == '~') {
+        if (i + 1 >= text.len or text[i + 1] == '/' or isTextPathBoundary(text[i + 1])) return true;
+        return false;
+    }
+    if (c == '$') {
+        if (std.mem.startsWith(u8, text[i..], "$HOME")) {
+            const j = i + 5;
+            if (j >= text.len or text[j] == '/' or isTextPathBoundary(text[j])) return true;
+        }
+        if (std.mem.startsWith(u8, text[i..], "${HOME}")) {
+            const j = i + 7;
+            if (j >= text.len or text[j] == '/' or isTextPathBoundary(text[j])) return true;
+        }
+        return false;
+    }
+    if (c == '.' and i + 1 < text.len and text[i + 1] == '.') {
+        if (i + 2 >= text.len or text[i + 2] == '/' or isTextPathBoundary(text[i + 2])) return true;
+        return false;
+    }
+    return false;
+}
+
+/// Scan shell commands and Code Mode snippets for paths outside the project.
+fn collectTextPaths(self: *App, text: []const u8, out: *std.ArrayList([]u8), code_mode: bool) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const prev_ok = i == 0 or isTextPathBoundary(text[i - 1]);
+        if (prev_ok and textPathStartsAt(text, i, code_mode)) {
+            var end = i;
+            while (end < text.len and !isTextPathBoundary(text[end])) end += 1;
+            if (end > i) {
+                const raw = text[i..end];
+                const as_file = raw[raw.len - 1] != '/';
+                const expanded = try expandHomePath(self, raw);
+                defer self.gpa.free(expanded);
+                const abs = try std.fs.path.resolve(self.gpa, &.{ self.cwd, expanded });
+                defer self.gpa.free(abs);
+                const canonical = try canonicalizeAbsolute(self, abs);
+                defer self.gpa.free(canonical);
+                try addOutsideFolderForResolved(self, out, canonical, as_file);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Collect the folders a tool wants to access. Returns true when the model
@@ -2006,6 +2206,10 @@ fn collectToolFolders(self: *App, name: []const u8, args: []const u8, out: *std.
         const to = jsonStrField(obj, "to") orelse jsonStrField(obj, "destination") orelse jsonStrField(obj, "dest");
         if (from) |p| try addOutsideFolderForPath(self, out, p, true);
         if (to) |p| try addOutsideFolderForPath(self, out, p, true);
+    } else if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) {
+        if (jsonStrField(obj, "command")) |cmd| try collectTextPaths(self, cmd, out, false);
+    } else if (std.mem.eql(u8, name, "execute")) {
+        if (jsonStrField(obj, "code")) |code| try collectTextPaths(self, code, out, true);
     }
     return false;
 }
@@ -2061,6 +2265,38 @@ fn permissionAlreadyText(gpa: std.mem.Allocator, folders: []const []u8) ![]u8 {
     return aw.toOwnedSlice();
 }
 
+fn isMutatingTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "write_file") or std.mem.eql(u8, name, "move_file") or
+        std.mem.eql(u8, name, "make_dir") or std.mem.eql(u8, name, "shell") or
+        std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "execute");
+}
+
+fn isSafeReadTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "list_dir") or
+        std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "grep") or
+        std.mem.eql(u8, name, "webfetch");
+}
+
+fn denyPendingWith(self: *App, entry: usize, tool: usize, text: []const u8, status: ToolStatus, loop: anytype) void {
+    const owned = self.gpa.dupe(u8, text) catch return;
+    completePendingTool(self, entry, tool, owned, status, loop);
+}
+
+fn questionSetupActive(self: *App, q: *QuestionState) void {
+    const item = q.current();
+    q.selected = 0;
+    q.checks.clearRetainingCapacity();
+    for (item.options.items) |_| {
+        q.checks.append(self.gpa, false) catch {};
+    }
+    q.custom.clear();
+    if (q.custom_answer) |a| {
+        self.gpa.free(a);
+        q.custom_answer = null;
+    }
+    q.typing = item.options.items.len == 0 and item.required;
+}
+
 fn openApproval(self: *App, entry: usize, tool: usize, loop: anytype) void {
     if (entry >= self.entries.items.len) return;
     const ent = &self.entries.items[entry];
@@ -2084,21 +2320,105 @@ fn openApproval(self: *App, entry: usize, tool: usize, loop: anytype) void {
         var state: QuestionState = .{
             .entry = entry,
             .tool = tool,
-            .question = parsed.question,
-            .options = parsed.options,
+            .args = parsed,
         };
-        parsed.question = &.{};
-        parsed.options = .empty;
-        if (state.options.items.len == 0) state.typing = true;
+        parsed.questions = .empty;
+        errdefer state.deinit(self.gpa);
+        questionSetupActive(self, &state);
         closePopup(self);
         clearSelection(self);
         self.popup = .{ .question = state };
         return;
     }
 
+    if (std.mem.eql(u8, name, "propose_plan")) {
+        var parsed = tools_mod.parseProposePlan(self.gpa, args) catch {
+            self.gpa.free(name);
+            self.gpa.free(args);
+            executeResolvedTool(self, entry, tool, true, false, loop);
+            return;
+        };
+        defer parsed.deinit(self.gpa);
+        if (self.policy == .deny_all) {
+            self.gpa.free(name);
+            self.gpa.free(args);
+            denyPendingWith(self, entry, tool, "Blocked by deny-all policy; the tool was not executed.", .denied, loop);
+            return;
+        }
+        if (self.policy == .skip_all) {
+            self.plan_mode = false;
+            const text = self.gpa.dupe(u8, "Plan approved. Edit tools are now allowed.") catch {
+                self.gpa.free(name);
+                self.gpa.free(args);
+                return;
+            };
+            self.gpa.free(name);
+            self.gpa.free(args);
+            completePendingTool(self, entry, tool, text, .done, loop);
+            return;
+        }
+        const plan_text = self.gpa.dupe(u8, parsed.plan) catch {
+            self.gpa.free(name);
+            self.gpa.free(args);
+            return;
+        };
+        closePopup(self);
+        clearSelection(self);
+        self.popup = .{ .approval = .{
+            .entry = entry,
+            .tool = tool,
+            .name = name,
+            .args = args,
+            .is_plan = true,
+            .plan_text = plan_text,
+        } };
+        return;
+    }
+
     var all_folders: std.ArrayList([]u8) = .empty;
     defer freeFolderList(self.gpa, &all_folders);
     const explicit = collectToolFolders(self, name, args, &all_folders) catch false;
+
+    if (explicit and all_folders.items.len == 0) {
+        // Invalid permissions call: let the tool report the validation error.
+        self.gpa.free(name);
+        self.gpa.free(args);
+        executeResolvedTool(self, entry, tool, true, false, loop);
+        return;
+    }
+
+    if (self.plan_mode and isMutatingTool(name)) {
+        self.gpa.free(name);
+        self.gpa.free(args);
+        denyPendingWith(self, entry, tool, "Blocked by plan mode: approve a plan with propose_plan, or turn plan mode off with /plan.", .denied, loop);
+        return;
+    }
+
+    if (self.policy == .deny_all) {
+        self.gpa.free(name);
+        self.gpa.free(args);
+        denyPendingWith(self, entry, tool, "Blocked by deny-all policy; the tool was not executed.", .denied, loop);
+        return;
+    }
+
+    if (self.policy == .skip_all) {
+        if (explicit) {
+            grantFolders(self, &self.allowed_folders, all_folders.items);
+            const text = permissionGrantText(self.gpa, all_folders.items, true) catch {
+                self.gpa.free(name);
+                self.gpa.free(args);
+                return;
+            };
+            self.gpa.free(name);
+            self.gpa.free(args);
+            completePendingTool(self, entry, tool, text, .done, loop);
+            return;
+        }
+        self.gpa.free(name);
+        self.gpa.free(args);
+        executeResolvedTool(self, entry, tool, true, false, loop);
+        return;
+    }
 
     var needed: std.ArrayList([]u8) = .empty;
     defer freeFolderList(self.gpa, &needed);
@@ -2113,65 +2433,63 @@ fn openApproval(self: *App, entry: usize, tool: usize, loop: anytype) void {
         };
     }
 
-    if (explicit) {
-        if (all_folders.items.len == 0) {
-            // Invalid permissions call: let the tool report the validation error.
+    if (self.policy == .read_only) {
+        const safe = isSafeReadTool(name);
+        if (!explicit and !safe) {
             self.gpa.free(name);
             self.gpa.free(args);
-            executeResolvedTool(self, entry, tool, true, false, loop);
+            denyPendingWith(self, entry, tool, "Blocked by read-only policy; the tool was not executed.", .denied, loop);
             return;
         }
-        if (needed.items.len == 0) {
+        if (safe and (all_folders.items.len == 0 or needed.items.len == 0)) {
             self.gpa.free(name);
             self.gpa.free(args);
-            const text = permissionAlreadyText(self.gpa, all_folders.items) catch return;
-            completePendingTool(self, entry, tool, text, .done, loop);
+            executeResolvedTool(self, entry, tool, true, true, loop);
             return;
         }
-    } else if (all_folders.items.len > 0 and needed.items.len == 0) {
-        // All required folders are already covered by this conversation's
-        // grants, so run the tool without another prompt.
+    }
+
+    if (explicit and needed.items.len == 0) {
+        self.gpa.free(name);
+        self.gpa.free(args);
+        const text = permissionAlreadyText(self.gpa, all_folders.items) catch return;
+        completePendingTool(self, entry, tool, text, .done, loop);
+        return;
+    }
+
+    // In-project tool calls run automatically under every policy. Only access
+    // to folders outside the project needs a permission prompt (except skip-all,
+    // which already returned above).
+    if (needed.items.len == 0) {
         self.gpa.free(name);
         self.gpa.free(args);
         executeResolvedTool(self, entry, tool, true, true, loop);
         return;
     }
 
-    if (explicit or needed.items.len > 0) {
-        const reason = extractReason(self.gpa, args);
-        var state: PermissionsState = .{
-            .entry = entry,
-            .tool = tool,
-            .name = name,
-            .args = args,
-            .reason = reason,
-            .explicit = explicit,
-        };
-        for (needed.items) |folder| {
-            const dup = self.gpa.dupe(u8, folder) catch {
-                state.deinit(self.gpa);
-                return;
-            };
-            state.folders.append(self.gpa, dup) catch {
-                self.gpa.free(dup);
-                state.deinit(self.gpa);
-                return;
-            };
-        }
-        closePopup(self);
-        clearSelection(self);
-        self.popup = .{ .permissions = state };
-        return;
-    }
-
-    closePopup(self);
-    clearSelection(self);
-    self.popup = .{ .approval = .{
+    const reason = extractReason(self.gpa, args);
+    var state: PermissionsState = .{
         .entry = entry,
         .tool = tool,
         .name = name,
         .args = args,
-    } };
+        .reason = reason,
+        .explicit = explicit,
+    };
+    for (needed.items) |folder| {
+        const dup = self.gpa.dupe(u8, folder) catch {
+            state.deinit(self.gpa);
+            return;
+        };
+        state.folders.append(self.gpa, dup) catch {
+            self.gpa.free(dup);
+            state.deinit(self.gpa);
+            return;
+        };
+    }
+    closePopup(self);
+    clearSelection(self);
+    self.popup = .{ .permissions = state };
 }
 
 fn setToolResult(self: *App, blk: *ToolBlock, text: []const u8, status: ToolStatus) void {
@@ -2211,7 +2529,7 @@ fn completePendingTool(self: *App, entry: usize, tool: usize, output: []u8, stat
     advanceAfterTool(self, loop);
 }
 
-fn executeResolvedTool(self: *App, entry: usize, tool: usize, allow: bool, consume_once: bool, loop: anytype) void {
+fn executeBlock(self: *App, entry: usize, tool: usize, allow: bool, consume_once: bool) void {
     if (entry >= self.entries.items.len) return;
     const ent = &self.entries.items[entry];
     if (ent.* != .assistant or tool >= ent.assistant.tools.items.len) return;
@@ -2239,7 +2557,10 @@ fn executeResolvedTool(self: *App, entry: usize, tool: usize, allow: bool, consu
         }
         saveSession(self);
     }
+}
 
+fn executeResolvedTool(self: *App, entry: usize, tool: usize, allow: bool, consume_once: bool, loop: anytype) void {
+    executeBlock(self, entry, tool, allow, consume_once);
     advanceAfterTool(self, loop);
 }
 
@@ -2250,7 +2571,19 @@ fn resolveApproval(self: *App, allow: bool, loop: anytype) bool {
     const a = self.popup.?.approval;
     const entry = a.entry;
     const tool = a.tool;
+    const is_plan = a.is_plan;
     closePopup(self);
+    if (is_plan) {
+        if (allow) {
+            self.plan_mode = false;
+            const text = self.gpa.dupe(u8, "Plan approved. Edit tools are now allowed.") catch return true;
+            completePendingTool(self, entry, tool, text, .done, loop);
+        } else {
+            const text = self.gpa.dupe(u8, "Plan not approved. Plan mode remains on; keep planning and propose a revised plan.") catch return true;
+            completePendingTool(self, entry, tool, text, .denied, loop);
+        }
+        return true;
+    }
     executeResolvedTool(self, entry, tool, allow, true, loop);
     return true;
 }
@@ -2348,27 +2681,133 @@ fn permissionsKey(self: *App, p: *PermissionsState, key: vaxis.Key, loop: anytyp
     }
 }
 
-fn questionAnswer(self: *App, q: *QuestionState, answer: []const u8, loop: anytype) void {
-    const text = std.fmt.allocPrint(self.gpa, "User answered: {s}", .{answer}) catch return;
-    const entry = q.entry;
-    const tool = q.tool;
-    closePopup(self);
-    completePendingTool(self, entry, tool, text, .done, loop);
+fn questionRows(q: *const QuestionState) usize {
+    const item = q.currentConst();
+    return item.options.items.len + 1 + (if (item.required) @as(usize, 0) else 1);
 }
 
-fn questionActivate(self: *App, q: *QuestionState, loop: anytype) void {
-    if (q.selected < q.options.items.len) {
-        questionAnswer(self, q, q.options.items[q.selected], loop);
-    } else {
-        q.typing = true;
-        q.custom.cursor = q.custom.buf.items.len;
+fn questionSummaryText(gpa: std.mem.Allocator, q: *const QuestionState) ![]u8 {
+    if (q.args.questions.items.len == 1) {
+        if (q.answers.items.len > 0) {
+            if (q.answers.items[0]) |answer| {
+                return std.fmt.allocPrint(gpa, "User answered: {s}", .{answer});
+            }
+        }
+        return gpa.dupe(u8, "User skipped the question.");
     }
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("User answers:\n");
+    for (q.args.questions.items, 0..) |item, i| {
+        const answer: []const u8 = if (i < q.answers.items.len)
+            (q.answers.items[i] orelse "(skipped)")
+        else
+            "(no answer)";
+        try w.print("{d}. {s}: {s}", .{ i + 1, item.question, answer });
+        if (i + 1 < q.args.questions.items.len) try w.writeAll("\n");
+    }
+    return aw.toOwnedSlice();
+}
+
+fn questionAdvance(self: *App, q: *QuestionState, answer: ?[]const u8, loop: anytype) void {
+    const owned: ?[]u8 = if (answer) |a|
+        self.gpa.dupe(u8, a) catch return
+    else
+        null;
+    q.answers.append(self.gpa, owned) catch {
+        if (owned) |o| self.gpa.free(o);
+        return;
+    };
+    if (q.index + 1 >= q.args.questions.items.len) {
+        const text = questionSummaryText(self.gpa, q) catch return;
+        const entry = q.entry;
+        const tool = q.tool;
+        closePopup(self);
+        completePendingTool(self, entry, tool, text, .done, loop);
+        return;
+    }
+    q.index += 1;
+    questionSetupActive(self, q);
+}
+
+fn questionMultiAnswer(self: *App, q: *const QuestionState) ?[]u8 {
+    const item = q.currentConst();
+    var aw: std.Io.Writer.Allocating = .init(self.gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+    var wrote = false;
+    for (item.options.items, 0..) |opt, i| {
+        if (i >= q.checks.items.len or !q.checks.items[i]) continue;
+        if (wrote) w.writeAll(", ") catch return null;
+        w.writeAll(opt) catch return null;
+        wrote = true;
+    }
+    if (q.custom_answer) |custom| {
+        const trimmed = std.mem.trim(u8, custom, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (wrote) w.writeAll(", ") catch return null;
+            w.writeAll(trimmed) catch return null;
+            wrote = true;
+        }
+    }
+    if (!wrote) return null;
+    return aw.toOwnedSlice() catch null;
+}
+
+fn questionConfirmMulti(self: *App, q: *QuestionState, loop: anytype) void {
+    const item = q.current();
+    const answer = questionMultiAnswer(self, q);
+    if (answer) |a| {
+        defer self.gpa.free(a);
+        questionAdvance(self, q, a, loop);
+        return;
+    }
+    if (!item.required) questionAdvance(self, q, null, loop);
+}
+
+fn questionToggleMulti(q: *QuestionState, idx: usize) void {
+    if (idx >= q.checks.items.len) return;
+    q.checks.items[idx] = !q.checks.items[idx];
+}
+
+fn questionStartTyping(self: *App, q: *QuestionState) void {
+    if (q.custom_answer) |a| {
+        q.custom.set(self.gpa, a) catch {};
+    }
+    q.typing = true;
+    q.custom.cursor = q.custom.buf.items.len;
+}
+
+fn questionRowActivate(self: *App, q: *QuestionState, row: usize, loop: anytype) void {
+    const item = q.current();
+    if (row < item.options.items.len) {
+        if (item.multi_select) {
+            questionToggleMulti(q, row);
+        } else {
+            questionAdvance(self, q, item.options.items[row], loop);
+        }
+        return;
+    }
+    if (row == item.options.items.len) {
+        questionStartTyping(self, q);
+        return;
+    }
+    // Skip row (only present for optional questions).
+    questionAdvance(self, q, null, loop);
 }
 
 fn questionSubmitCustom(self: *App, q: *QuestionState, loop: anytype) void {
+    const item = q.current();
     const answer = std.mem.trim(u8, q.custom.buf.items, " \t\r\n");
     if (answer.len == 0) return;
-    questionAnswer(self, q, answer, loop);
+    if (item.multi_select) {
+        if (q.custom_answer) |old| self.gpa.free(old);
+        q.custom_answer = self.gpa.dupe(u8, answer) catch null;
+        q.typing = false;
+        return;
+    }
+    questionAdvance(self, q, answer, loop);
 }
 
 fn questionCancel(self: *App, q: *QuestionState, loop: anytype) void {
@@ -2380,7 +2819,8 @@ fn questionCancel(self: *App, q: *QuestionState, loop: anytype) void {
 }
 
 fn questionKey(self: *App, q: *QuestionState, key: vaxis.Key, loop: anytype) void {
-    const total = q.options.items.len + 1;
+    const total = questionRows(q);
+    const item = q.current();
     if (q.typing) {
         if (isEnter(key, false)) {
             questionSubmitCustom(self, q, loop);
@@ -2398,19 +2838,37 @@ fn questionKey(self: *App, q: *QuestionState, key: vaxis.Key, loop: anytype) voi
         q.selected = (q.selected + 1) % total;
         return;
     }
+    if (item.multi_select and key.matches(' ', .{})) {
+        if (q.selected < item.options.items.len) questionToggleMulti(q, q.selected);
+        return;
+    }
     if (isEnter(key, false)) {
-        questionActivate(self, q, loop);
+        if (item.multi_select) {
+            if (q.selected < item.options.items.len) {
+                questionConfirmMulti(self, q, loop);
+            } else if (q.selected == item.options.items.len) {
+                if (q.custom_answer != null) {
+                    questionConfirmMulti(self, q, loop);
+                } else {
+                    questionStartTyping(self, q);
+                }
+            } else {
+                questionAdvance(self, q, null, loop);
+            }
+        } else {
+            questionRowActivate(self, q, q.selected, loop);
+        }
         return;
     }
     if (key.mods.ctrl or key.mods.alt or key.mods.super or key.mods.meta) return;
-    // Letter shortcuts: A/B/C… choose an option or enter custom typing.
+    // Letter shortcuts: A/B/C… choose or toggle an option, custom or skip row.
     var idx: usize = 0;
     while (idx < total and idx < 26) : (idx += 1) {
         const upper: u21 = @intCast('A' + idx);
         const lower: u21 = @intCast('a' + idx);
         if (key.matches(upper, .{}) or key.matches(lower, .{})) {
             q.selected = idx;
-            questionActivate(self, q, loop);
+            questionRowActivate(self, q, idx, loop);
             return;
         }
     }
@@ -2421,7 +2879,7 @@ fn questionKey(self: *App, q: *QuestionState, key: vaxis.Key, loop: anytype) voi
             const ni: usize = @intCast(n - '1');
             if (ni < total) {
                 q.selected = ni;
-                questionActivate(self, q, loop);
+                questionRowActivate(self, q, ni, loop);
             }
             return;
         }
@@ -3563,7 +4021,7 @@ fn popupWheel(self: *App, dir: i8) void {
             },
             .question => |*q| {
                 if (q.typing) return;
-                const count = q.options.items.len + 1;
+                const count = questionRows(q);
                 if (dir < 0) {
                     q.selected = if (q.selected == 0) count - 1 else q.selected - 1;
                 } else {
@@ -3648,9 +4106,15 @@ fn popupClick(self: *App, col: i32, row: i32, loop: anytype) void {
                 const idx_off = row - @as(i32, g.list_y);
                 if (idx_off < 0 or idx_off >= @as(i32, g.list_h)) return;
                 const idx = g.first + @as(usize, @intCast(idx_off));
-                if (idx >= q.options.items.len + 1) return;
-                if (idx == q.selected) {
-                    questionActivate(self, q, loop);
+                const total = questionRows(q);
+                if (idx >= total) return;
+                const item = q.current();
+                if (item.multi_select and idx < item.options.items.len) {
+                    q.selected = idx;
+                    q.typing = false;
+                    questionToggleMulti(q, idx);
+                } else if (idx == q.selected) {
+                    questionRowActivate(self, q, idx, loop);
                 } else {
                     q.selected = idx;
                     q.typing = false;
@@ -3803,7 +4267,7 @@ fn handlePaste(self: *App, text: []const u8) void {
                 .permissions => {},
                 .question => |*q| {
                     q.custom.insertSanitized(self.gpa, text, false) catch return;
-                    q.selected = q.options.items.len;
+                    q.selected = q.current().options.items.len;
                     q.typing = true;
                 },
             }
@@ -3983,14 +4447,18 @@ fn toggleToolAt(self: *App, li: usize) bool {
     if (!self.has_lay or li >= self.lay.lines.items.len) return false;
     const vl = self.lay.lines.items[li];
     if (vl.tool == null) return false;
-    if (vl.kind != .tool_cmd and vl.kind != .tool_out and vl.kind != .tool_hint) return false;
+    if (vl.kind != .tool_group and vl.kind != .tool_row and vl.kind != .tool_out and vl.kind != .tool_hint) return false;
     if (vl.entry >= self.entries.items.len) return false;
     const entry = &self.entries.items[vl.entry];
     if (entry.* != .assistant) return false;
     const tools = entry.assistant.tools.items;
     const ti = vl.tool.?;
     if (ti >= tools.len) return false;
-    tools[ti].expanded = !tools[ti].expanded;
+    if (vl.kind == .tool_group) {
+        tools[ti].group_open = !tools[ti].group_open;
+    } else {
+        tools[ti].expanded = !tools[ti].expanded;
+    }
     return true;
 }
 
@@ -4238,9 +4706,14 @@ test "collectToolFolders extracts outside paths, explicit requests and reasons" 
     const outside_file = try std.fs.path.join(gpa, &.{ outside_dir, "secret.txt" });
     defer gpa.free(outside_file);
 
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", parent);
+
     var app: App = undefined;
     app.io = io;
     app.gpa = gpa;
+    app.env = &env;
     app.cwd = @constCast(cwd);
     app.allowed_folders = .empty;
     app.once_folders = .empty;
@@ -4291,6 +4764,60 @@ test "collectToolFolders extracts outside paths, explicit requests and reasons" 
         try std.testing.expectEqualStrings(outside_dir, folders.items[0]);
     }
 
+    // Home-relative paths resolve against HOME, not the project folder.
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        const explicit = try collectToolFolders(&app, "read_file", "{\"path\":\"~/notes.txt\"}", &folders);
+        try std.testing.expect(!explicit);
+        try std.testing.expectEqual(@as(usize, 1), folders.items.len);
+        try std.testing.expectEqualStrings(parent, folders.items[0]);
+    }
+
+    // Shell commands inside the project stay automatic; outside paths request folders.
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        _ = try collectToolFolders(&app, "shell", "{\"command\":\"ls src && cat README.md\"}", &folders);
+        try std.testing.expectEqual(@as(usize, 0), folders.items.len);
+    }
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        _ = try collectToolFolders(&app, "shell", "{\"command\":\"cat /etc/passwd 2>/dev/null\"}", &folders);
+        try std.testing.expectEqual(@as(usize, 1), folders.items.len);
+        try std.testing.expectEqualStrings("/etc", folders.items[0]);
+    }
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        const args = try std.fmt.allocPrint(gpa, "{{\"command\":\"cat {s}\",\"timeout\":5}}", .{outside_file});
+        defer gpa.free(args);
+        _ = try collectToolFolders(&app, "bash", args, &folders);
+        try std.testing.expectEqual(@as(usize, 1), folders.items.len);
+        try std.testing.expectEqualStrings(outside_dir, folders.items[0]);
+    }
+
+    // Code Mode snippets also get checked for outside paths.
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        const args = try std.fmt.allocPrint(gpa, "{{\"code\":\"const x = \\\"inside.txt\\\"; await tools.read_file({{path: \\\"{s}\\\"}})\"}}", .{outside_file});
+        defer gpa.free(args);
+        _ = try collectToolFolders(&app, "execute", args, &folders);
+        try std.testing.expectEqual(@as(usize, 1), folders.items.len);
+        try std.testing.expectEqualStrings(outside_dir, folders.items[0]);
+    }
+
+    // Explicit permissions requests for the project folder itself are already allowed.
+    {
+        var folders: std.ArrayList([]u8) = .empty;
+        defer freeFolderList(gpa, &folders);
+        const explicit = try collectToolFolders(&app, "permissions", "{\"folders\":[\".\"]}", &folders);
+        try std.testing.expect(explicit);
+        try std.testing.expectEqual(@as(usize, 0), folders.items.len);
+    }
+
     // Explicit permissions tool returns resolved folders and its reason.
     {
         var folders: std.ArrayList([]u8) = .empty;
@@ -4324,9 +4851,14 @@ test "folder grants cover children and one-shot grants are consumed" {
     const child_dir = try std.fs.path.join(gpa, &.{ outside_dir, "child" });
     defer gpa.free(child_dir);
 
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", parent);
+
     var app: App = undefined;
     app.io = io;
     app.gpa = gpa;
+    app.env = &env;
     app.cwd = @constCast(cwd);
     app.allowed_folders = .empty;
     app.once_folders = .empty;

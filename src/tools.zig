@@ -199,18 +199,56 @@ pub const declarations_json =
     \\    "type": "function",
     \\    "function": {
     \\      "name": "ask_user",
-    \\      "description": "Ask the user a question when you need a decision, preference, or missing information. Provide concise options when useful; the user can always choose or type a custom answer. Use this instead of guessing.",
+    \\      "description": "Ask the user one or more questions when you need a decision, preference, or missing information. Provide concise options when useful; the user can always choose or type a custom answer. Supports multi-select options and optional questions that the user may skip.",
     \\      "parameters": {
     \\        "type": "object",
     \\        "properties": {
-    \\          "question": {"type": "string", "description": "The question to ask the user"},
+    \\          "question": {"type": "string", "description": "The question to ask the user (single-question shorthand)"},
     \\          "options": {
     \\            "type": "array",
     \\            "items": {"type": "string"},
-    \\            "description": "Optional suggested answers (at most 16). The user can always type a custom answer."
+    \\            "description": "Optional suggested answers for a single question (at most 16). The user can always type a custom answer."
+    \\          },
+    \\          "multi_select": {"type": "boolean", "description": "Allow choosing more than one option for the single question (optional, default false)"},
+    \\          "required": {"type": "boolean", "description": "Whether the single question must be answered (optional, default true)"},
+    \\          "questions": {
+    \\            "type": "array",
+    \\            "description": "Ask multiple questions in one call (1-8 items), in order.",
+    \\            "items": {
+    \\              "type": "object",
+    \\              "properties": {
+    \\                "question": {"type": "string", "description": "The question to ask the user"},
+    \\                "options": {
+    \\                  "type": "array",
+    \\                  "items": {"type": "string"},
+    \\                  "description": "Optional suggested answers (at most 16)"
+    \\                },
+    \\                "multi_select": {"type": "boolean", "description": "Allow choosing more than one option (optional, default false)"},
+    \\                "required": {"type": "boolean", "description": "Whether the question must be answered (optional, default true)"}
+    \\              },
+    \\              "required": ["question"]
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  },
+    \\  {
+    \\    "type": "function",
+    \\    "function": {
+    \\      "name": "propose_plan",
+    \\      "description": "Present a concrete plan for the user to approve. In plan mode, mutating tools stay blocked until the user approves a plan. Include the steps and, when useful, the files that will change.",
+    \\      "parameters": {
+    \\        "type": "object",
+    \\        "properties": {
+    \\          "plan": {"type": "string", "description": "The proposed plan, as concise steps"},
+    \\          "files": {
+    \\            "type": "array",
+    \\            "items": {"type": "string"},
+    \\            "description": "Files expected to change (optional)"
     \\          }
     \\        },
-    \\        "required": ["question"]
+    \\        "required": ["plan"]
     \\      }
     \\    }
     \\  },
@@ -254,6 +292,7 @@ pub const max_webfetch_bytes: usize = 2 * 1024 * 1024;
 pub const default_webfetch_timeout: u32 = 30;
 pub const max_webfetch_timeout: u32 = 120;
 pub const max_question_options: usize = 16;
+pub const max_questions: usize = 8;
 pub const execute_timeout_seconds: u32 = 120;
 pub const max_execute_result: usize = 200 * 1024;
 
@@ -394,14 +433,17 @@ pub fn executeWithEnv(
     if (std.mem.eql(u8, name, "webfetch")) return webFetchTool(gpa, io, env, cwd, obj);
     if (std.mem.eql(u8, name, "permissions")) return permissionsTool(gpa, obj);
     if (std.mem.eql(u8, name, "ask_user")) return askUserTool(gpa, obj);
+    if (std.mem.eql(u8, name, "propose_plan")) return proposePlanTool(gpa, obj);
     return failFmt(gpa, "Error: unknown tool \"{s}\"", .{name});
 }
 
-pub const AskUserArgs = struct {
+pub const AskQuestion = struct {
     question: []u8,
     options: std.ArrayList([]u8) = .empty,
+    multi_select: bool = false,
+    required: bool = true,
 
-    pub fn deinit(self: *AskUserArgs, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *AskQuestion, gpa: std.mem.Allocator) void {
         gpa.free(self.question);
         for (self.options.items) |o| gpa.free(o);
         self.options.deinit(gpa);
@@ -409,27 +451,101 @@ pub const AskUserArgs = struct {
     }
 };
 
-fn parseAskUserObject(gpa: std.mem.Allocator, obj: std.json.ObjectMap) !AskUserArgs {
+pub const AskUserArgs = struct {
+    questions: std.ArrayList(AskQuestion) = .empty,
+
+    pub fn deinit(self: *AskUserArgs, gpa: std.mem.Allocator) void {
+        for (self.questions.items) |*q| q.deinit(gpa);
+        self.questions.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+const QuestionParseError = error{
+    InvalidQuestion,
+    InvalidOptions,
+    InvalidOption,
+    TooManyOptions,
+    InvalidQuestions,
+    TooManyQuestions,
+    InvalidQuestionObject,
+    InvalidRequired,
+    InvalidMultiSelect,
+    InvalidMultiSelectOptions,
+    ConflictingQuestionArgs,
+    OutOfMemory,
+};
+
+fn parseQuestionOptions(gpa: std.mem.Allocator, obj: std.json.ObjectMap, out: *std.ArrayList([]u8)) QuestionParseError!void {
+    const ov = obj.get("options") orelse return;
+    if (ov == .null) return;
+    if (ov != .array) return error.InvalidOptions;
+    if (ov.array.items.len > max_question_options) return error.TooManyOptions;
+    for (ov.array.items) |item| {
+        if (item != .string) return error.InvalidOption;
+        const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidOption;
+        const dup = gpa.dupe(u8, trimmed) catch return error.OutOfMemory;
+        out.append(gpa, dup) catch {
+            gpa.free(dup);
+            return error.OutOfMemory;
+        };
+    }
+}
+
+fn parseBoolField(obj: std.json.ObjectMap, key: []const u8, default_value: bool, err: QuestionParseError) QuestionParseError!bool {
+    const v = obj.get(key) orelse return default_value;
+    return switch (v) {
+        .bool => |b| b,
+        else => err,
+    };
+}
+
+fn parseAskQuestion(gpa: std.mem.Allocator, obj: std.json.ObjectMap) QuestionParseError!AskQuestion {
+    const raw_q = strArg(obj, "question") orelse return error.InvalidQuestionObject;
+    const q = std.mem.trim(u8, raw_q, " \t\r\n");
+    if (q.len == 0) return error.InvalidQuestionObject;
+    var item: AskQuestion = .{ .question = gpa.dupe(u8, q) catch return error.OutOfMemory };
+    errdefer item.deinit(gpa);
+    try parseQuestionOptions(gpa, obj, &item.options);
+    item.multi_select = try parseBoolField(obj, "multi_select", false, error.InvalidMultiSelect);
+    item.required = try parseBoolField(obj, "required", true, error.InvalidRequired);
+    if (item.multi_select and item.options.items.len == 0) return error.InvalidMultiSelectOptions;
+    return item;
+}
+
+fn parseAskUserObject(gpa: std.mem.Allocator, obj: std.json.ObjectMap) QuestionParseError!AskUserArgs {
+    var out: AskUserArgs = .{};
+    errdefer out.deinit(gpa);
+
+    if (obj.get("questions")) |qv| {
+        if (obj.get("question") != null or obj.get("options") != null or
+            obj.get("multi_select") != null or obj.get("required") != null)
+        {
+            return error.ConflictingQuestionArgs;
+        }
+        if (qv != .array) return error.InvalidQuestions;
+        const items = qv.array.items;
+        if (items.len == 0) return error.InvalidQuestions;
+        if (items.len > max_questions) return error.TooManyQuestions;
+        for (items) |it| {
+            if (it != .object) return error.InvalidQuestionObject;
+            const item = try parseAskQuestion(gpa, it.object);
+            out.questions.append(gpa, item) catch return error.OutOfMemory;
+        }
+        return out;
+    }
+
     const raw_q = strArg(obj, "question") orelse return error.InvalidQuestion;
     const q = std.mem.trim(u8, raw_q, " \t\r\n");
     if (q.len == 0) return error.InvalidQuestion;
-    var out: AskUserArgs = .{ .question = try gpa.dupe(u8, q) };
-    errdefer out.deinit(gpa);
-    if (obj.get("options")) |ov| {
-        if (ov == .null) return out;
-        if (ov != .array) return error.InvalidOptions;
-        if (ov.array.items.len > max_question_options) return error.TooManyOptions;
-        for (ov.array.items) |item| {
-            if (item != .string) return error.InvalidOption;
-            const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
-            if (trimmed.len == 0) return error.InvalidOption;
-            const dup = try gpa.dupe(u8, trimmed);
-            out.options.append(gpa, dup) catch {
-                gpa.free(dup);
-                return error.OutOfMemory;
-            };
-        }
-    }
+    var item: AskQuestion = .{ .question = gpa.dupe(u8, q) catch return error.OutOfMemory };
+    errdefer item.deinit(gpa);
+    try parseQuestionOptions(gpa, obj, &item.options);
+    item.multi_select = try parseBoolField(obj, "multi_select", false, error.InvalidMultiSelect);
+    item.required = try parseBoolField(obj, "required", true, error.InvalidRequired);
+    if (item.multi_select and item.options.items.len == 0) return error.InvalidMultiSelectOptions;
+    out.questions.append(gpa, item) catch return error.OutOfMemory;
     return out;
 }
 
@@ -448,10 +564,70 @@ fn askUserTool(gpa: std.mem.Allocator, obj: std.json.ObjectMap) Result {
         error.InvalidOptions => return failFmt(gpa, "Error: ask_user \"options\" must be an array of strings", .{}),
         error.InvalidOption => return failFmt(gpa, "Error: ask_user \"options\" must contain non-empty strings", .{}),
         error.TooManyOptions => return failFmt(gpa, "Error: ask_user supports at most {d} options", .{max_question_options}),
+        error.InvalidQuestions => return failFmt(gpa, "Error: ask_user \"questions\" must be a non-empty array of question objects", .{}),
+        error.TooManyQuestions => return failFmt(gpa, "Error: ask_user supports at most {d} questions", .{max_questions}),
+        error.InvalidQuestionObject => return failFmt(gpa, "Error: ask_user each question must be an object with a non-empty \"question\" string", .{}),
+        error.InvalidRequired => return failFmt(gpa, "Error: ask_user \"required\" must be a boolean", .{}),
+        error.InvalidMultiSelect => return failFmt(gpa, "Error: ask_user \"multi_select\" must be a boolean", .{}),
+        error.InvalidMultiSelectOptions => return failFmt(gpa, "Error: ask_user multi_select questions need at least one option", .{}),
+        error.ConflictingQuestionArgs => return failFmt(gpa, "Error: ask_user cannot combine \"questions\" with top-level \"question\", \"options\", \"multi_select\" or \"required\"", .{}),
         error.OutOfMemory => return .{ .output = oom(), .ok = false },
     };
     parsed.deinit(gpa);
     return failFmt(gpa, "Error: ask_user can only be answered interactively by the user", .{});
+}
+
+pub const ProposePlanArgs = struct {
+    plan: []u8,
+    files: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *ProposePlanArgs, gpa: std.mem.Allocator) void {
+        gpa.free(self.plan);
+        for (self.files.items) |f| gpa.free(f);
+        self.files.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+fn parseProposePlanObject(gpa: std.mem.Allocator, obj: std.json.ObjectMap) !ProposePlanArgs {
+    const raw = strArg(obj, "plan") orelse return error.InvalidPlan;
+    const plan = std.mem.trim(u8, raw, " \t\r\n");
+    if (plan.len == 0) return error.InvalidPlan;
+    var out: ProposePlanArgs = .{ .plan = try gpa.dupe(u8, plan) };
+    errdefer out.deinit(gpa);
+    if (obj.get("files")) |fv| {
+        if (fv == .null) return out;
+        if (fv != .array) return error.InvalidPlanFiles;
+        for (fv.array.items) |item| {
+            if (item != .string) return error.InvalidPlanFile;
+            const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+            if (trimmed.len == 0) return error.InvalidPlanFile;
+            const dup = try gpa.dupe(u8, trimmed);
+            out.files.append(gpa, dup) catch {
+                gpa.free(dup);
+                return error.OutOfMemory;
+            };
+        }
+    }
+    return out;
+}
+
+pub fn parseProposePlan(gpa: std.mem.Allocator, arguments: []const u8) !ProposePlanArgs {
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, arguments, .{}) catch return error.InvalidJson;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidArguments;
+    return parseProposePlanObject(gpa, parsed.value.object);
+}
+
+fn proposePlanTool(gpa: std.mem.Allocator, obj: std.json.ObjectMap) Result {
+    var parsed = parseProposePlanObject(gpa, obj) catch |err| switch (err) {
+        error.InvalidPlan => return failFmt(gpa, "Error: propose_plan needs a non-empty \"plan\" string", .{}),
+        error.InvalidPlanFiles => return failFmt(gpa, "Error: propose_plan \"files\" must be an array of strings", .{}),
+        error.InvalidPlanFile => return failFmt(gpa, "Error: propose_plan \"files\" must contain non-empty strings", .{}),
+        error.OutOfMemory => return .{ .output = oom(), .ok = false },
+    };
+    parsed.deinit(gpa);
+    return failFmt(gpa, "Error: propose_plan can only be approved interactively by the user", .{});
 }
 
 fn permissionsTool(gpa: std.mem.Allocator, obj: std.json.ObjectMap) Result {
@@ -2123,11 +2299,11 @@ test "declarations_json is valid JSON with expected tools" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
     const arr = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 14), arr.len);
+    try std.testing.expectEqual(@as(usize, 15), arr.len);
     const expected = [_][]const u8{
-        "read_file", "write_file",   "move_file", "list_dir",    "make_dir",
-        "glob",      "grep",         "shell",     "bash",        "execute",
-        "webfetch",  "update_state", "ask_user",  "permissions",
+        "read_file", "write_file",   "move_file", "list_dir",     "make_dir",
+        "glob",      "grep",         "shell",     "bash",         "execute",
+        "webfetch",  "update_state", "ask_user",  "propose_plan", "permissions",
     };
     for (expected, 0..) |name, idx| {
         try std.testing.expectEqualStrings(name, arr[idx].object.get("function").?.object.get("name").?.string);
@@ -2141,19 +2317,68 @@ test "ask_user parser accepts options and custom-only questions" {
     {
         var a = try parseAskUser(gpa, "{\"question\":\"Pick a color\",\"options\":[\"Blue\",\" Red \",\"Cyan\"]}");
         defer a.deinit(gpa);
-        try std.testing.expectEqualStrings("Pick a color", a.question);
-        try std.testing.expectEqual(@as(usize, 3), a.options.items.len);
-        try std.testing.expectEqualStrings("Red", a.options.items[1]);
+        try std.testing.expectEqual(@as(usize, 1), a.questions.items.len);
+        try std.testing.expectEqualStrings("Pick a color", a.questions.items[0].question);
+        try std.testing.expectEqual(@as(usize, 3), a.questions.items[0].options.items.len);
+        try std.testing.expectEqualStrings("Red", a.questions.items[0].options.items[1]);
     }
     {
         var a = try parseAskUser(gpa, "{\"question\":\"Name?\"}");
         defer a.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 0), a.options.items.len);
+        try std.testing.expectEqual(@as(usize, 0), a.questions.items[0].options.items.len);
     }
     try std.testing.expectError(error.InvalidQuestion, parseAskUser(gpa, "{\"question\":\"  \"}"));
     try std.testing.expectError(error.InvalidOptions, parseAskUser(gpa, "{\"question\":\"Q\",\"options\":\"Blue\"}"));
     try std.testing.expectError(error.InvalidOption, parseAskUser(gpa, "{\"question\":\"Q\",\"options\":[\"Blue\",1]}"));
     try std.testing.expectError(error.InvalidJson, parseAskUser(gpa, "{nope"));
+}
+
+test "ask_user parser handles multiple, optional, and multi-select questions" {
+    const gpa = std.testing.allocator;
+    {
+        var a = try parseAskUser(gpa,
+            \\{"questions":[
+            \\  {"question":"Which ones?","options":["A","B","C"],"multi_select":true},
+            \\  {"question":"Notes?","required":false}
+            \\]}
+        );
+        defer a.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), a.questions.items.len);
+        try std.testing.expect(a.questions.items[0].multi_select);
+        try std.testing.expect(a.questions.items[0].required);
+        try std.testing.expect(a.questions.items[1].multi_select == false);
+        try std.testing.expect(a.questions.items[1].required == false);
+    }
+    try std.testing.expectError(error.InvalidQuestions, parseAskUser(gpa, "{\"questions\":[]}"));
+    try std.testing.expectError(error.InvalidQuestions, parseAskUser(gpa, "{\"questions\":\"nope\"}"));
+    try std.testing.expectError(error.InvalidQuestionObject, parseAskUser(gpa, "{\"questions\":[{\"question\":\" \"}]}"));
+    try std.testing.expectError(error.InvalidRequired, parseAskUser(gpa, "{\"question\":\"Q\",\"required\":\"no\"}"));
+    try std.testing.expectError(error.InvalidMultiSelectOptions, parseAskUser(gpa, "{\"question\":\"Q\",\"multi_select\":true}"));
+    try std.testing.expectError(error.ConflictingQuestionArgs, parseAskUser(gpa, "{\"question\":\"Q\",\"questions\":[{\"question\":\"R\"}]}"));
+    {
+        var too_many: std.ArrayList(u8) = .empty;
+        defer too_many.deinit(gpa);
+        try too_many.appendSlice(gpa, "{\"questions\":[");
+        for (0..9) |i| {
+            if (i > 0) try too_many.append(gpa, ',');
+            try too_many.appendSlice(gpa, "{\"question\":\"Q\"}");
+        }
+        try too_many.appendSlice(gpa, "]}");
+        try std.testing.expectError(error.TooManyQuestions, parseAskUser(gpa, too_many.items));
+    }
+}
+
+test "propose_plan parser accepts a plan and optional files" {
+    const gpa = std.testing.allocator;
+    {
+        var p = try parseProposePlan(gpa, "{\"plan\":\"Do the thing\",\"files\":[\"src/a.zig\"]}");
+        defer p.deinit(gpa);
+        try std.testing.expectEqualStrings("Do the thing", p.plan);
+        try std.testing.expectEqual(@as(usize, 1), p.files.items.len);
+    }
+    try std.testing.expectError(error.InvalidPlan, parseProposePlan(gpa, "{\"plan\":\"  \"}"));
+    try std.testing.expectError(error.InvalidPlanFiles, parseProposePlan(gpa, "{\"plan\":\"P\",\"files\":\"x\"}"));
+    try std.testing.expectError(error.InvalidPlanFile, parseProposePlan(gpa, "{\"plan\":\"P\",\"files\":[1]}"));
 }
 
 test "ask_user execute returns validation errors and never answers" {
