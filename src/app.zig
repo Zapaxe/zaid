@@ -48,8 +48,10 @@ pub const ToolBlock = struct {
     output: []u8,
     status: ToolStatus = .done,
     expanded: bool = false,
+    /// Non-negative wall time spent executing the tool, in milliseconds.
+    elapsed_ms: i64 = 0,
     /// For the first tool in a grouped run, whether the group is expanded.
-    group_open: bool = false,
+    group_open: bool = true,
 
     pub fn deinit(self: *ToolBlock, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
@@ -461,6 +463,16 @@ pub const ApprovalPolicy = enum {
         };
     }
 
+    /// Lowercase value shown in the compact header.
+    pub fn value(self: ApprovalPolicy) []const u8 {
+        return switch (self) {
+            .ask => "ask",
+            .read_only => "read-only",
+            .deny_all => "deny all",
+            .skip_all => "skip all permissions",
+        };
+    }
+
     pub fn parse(raw: []const u8) ?ApprovalPolicy {
         if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
         if (std.ascii.eqlIgnoreCase(raw, "read-only") or std.ascii.eqlIgnoreCase(raw, "read_only") or
@@ -589,7 +601,7 @@ const demo_reasoning =
 const demo_answer =
     \\This is a demo response streamed from inside Zaid, so no provider is needed.
     \\
-    \\The transcript above shows compact tool rows: phase 1 never runs real commands, it only renders tool output handed to it by the agent loop. Click a row to reveal its details, and repeated tool calls of the same kind collapse into a single summary you can expand.
+    \\The transcript above shows compact tool rows: phase 1 never runs real commands, it only renders tool output handed to it by the agent loop. Click a row to reveal its details, and consecutive tool calls of the same kind group into one summary you can collapse or expand.
     \\
     \\Things to try: type another message, drag to select text (it copies on release), scroll with the wheel, or press Esc twice while this answer is still arriving to stop it and keep what is already there.
 ;
@@ -1146,6 +1158,24 @@ fn resumeSession(self: *App, id: []const u8) void {
 // Demo transcript and simulated stream
 // ---------------------------------------------------------------------------
 
+fn appendDemoTool(
+    self: *App,
+    msg: *Msg,
+    name: []const u8,
+    args: []const u8,
+    output: []const u8,
+    status: ToolStatus,
+    elapsed_ms: i64,
+) void {
+    if (makeToolBlock(self.gpa, "", name, args, output, status) catch null) |blk0| {
+        var blk = blk0;
+        blk.elapsed_ms = elapsed_ms;
+        msg.tools.append(self.gpa, blk) catch {
+            blk.deinit(self.gpa);
+        };
+    }
+}
+
 fn loadDemoTranscript(self: *App) void {
     // User message.
     {
@@ -1156,31 +1186,51 @@ fn loadDemoTranscript(self: *App) void {
             return;
         };
     }
-    // Assistant message with a sample tool block, matching the sketch.
+    // Assistant message with a sample explore run, matching the sketch.
     {
         var msg: Msg = .{};
         msg.thought_secs = 3.2;
         msg.took_secs = 8.4;
         msg.first_token_ms = 0;
         msg.reasoning.appendSlice(self.gpa, demo_reasoning) catch {};
-        const output =
+        const list_output =
+            "Folder: .\n" ++
+            "d  src/\n" ++
+            "d  tests/\n" ++
+            "-  README.md (1820 bytes)\n" ++
+            "-  build.zig (2314 bytes)\n" ++
+            "-  build.zig.zon (512 bytes)\n";
+        appendDemoTool(self, &msg, "list_dir", "{\"path\":\".\"}", list_output, .done, 1200);
+        const readme_output =
+            "   1\t# Zaid\n" ++
+            "   2\t\n" ++
+            "   3\tA small terminal coding agent written in Zig.\n" ++
+            "   4\tIt streams replies, runs tools with your approval, and\n" ++
+            "   5\tkeeps the transcript in a scrollable, selectable view.\n";
+        appendDemoTool(self, &msg, "read_file", "{\"path\":\"README.md\"}", readme_output, .done, 5800);
+        const ls_output =
             "total 48\n" ++
             "drwxr-xr-x 6 dilith users 4096 Dec 22 09:14 .\n" ++
             "drwxr-xr-x 3 dilith users 4096 Dec 20 18:02 ..\n" ++
-            "drwxr-xr-x 8 dilith users 4096 Dec 22 09:10 .git\n" ++
             "-rw-r--r-- 1 dilith users 2314 Dec 21 21:40 build.zig\n" ++
             "-rw-r--r-- 1 dilith users  512 Dec 21 21:40 build.zig.zon\n" ++
             "-rw-r--r-- 1 dilith users 4510 Dec 22 08:55 plan.md\n" ++
             "drwxr-xr-x 4 dilith users 4096 Dec 22 09:12 src\n";
-        if (makeToolBlock(self.gpa, "", "list_dir", "{\"path\":\".\"}", output, .done) catch null) |blk| {
-            msg.tools.append(self.gpa, blk) catch {
-                var b = blk;
-                b.deinit(self.gpa);
-            };
-        }
+        appendDemoTool(self, &msg, "shell", "{\"command\":\"ls -la\"}", ls_output, .done, 200);
+        const log_output =
+            "fatal: not a git repository (or any of the parent directories): .git\n" ++
+            "[exit code 128]\n";
+        appendDemoTool(self, &msg, "shell", "{\"command\":\"git log --oneline -5\"}", log_output, .failed, 6500);
+        const plan_output =
+            "   1\t# Plan\n" ++
+            "   2\t\n" ++
+            "   3\t1. Render the transcript.\n" ++
+            "   4\t2. Group tool runs by activity.\n" ++
+            "   5\t3. Keep approvals explicit and local.\n";
+        appendDemoTool(self, &msg, "read_file", "{\"path\":\"plan.md\"}", plan_output, .done, 15100);
         msg.content.appendSlice(
             self.gpa,
-            "This folder holds the Zaid terminal agent, written in Zig. The build files sit at the top level, plan.md describes what it should do, and src/ contains the source modules.\n\nThe command block above is sample output shown in --demo mode; real command execution arrives in phase 2.",
+            "This folder holds the Zaid terminal agent, written in Zig. The build files sit at the top level, plan.md describes what it should do, and src/ contains the source modules.\n\nThe tool run above is sample output shown in --demo mode; real command execution arrives in phase 2.",
         ) catch {};
         self.entries.append(self.gpa, .{ .assistant = msg }) catch {
             msg.deinit(self.gpa);
@@ -1253,10 +1303,11 @@ fn demoTick(self: *App) void {
             "drwxr-xr-x 2 dilith users 4096 Dec 22 09:14 .\n" ++
             "drwxr-xr-x 3 dilith users 4096 Dec 22 09:14 ..\n" ++
             "-rw-r--r-- 1 dilith users  128 Dec 22 09:14 notes.txt\n";
-        if (makeToolBlock(self.gpa, "", "list_dir", "{\"path\":\".\"}", out, .done) catch null) |blk| {
+        if (makeToolBlock(self.gpa, "", "list_dir", "{\"path\":\".\"}", out, .done) catch null) |blk0| {
+            var blk = blk0;
+            blk.elapsed_ms = 1200;
             msg.tools.append(self.gpa, blk) catch {
-                var b = blk;
-                b.deinit(self.gpa);
+                blk.deinit(self.gpa);
             };
         }
     }
@@ -2542,7 +2593,10 @@ fn executeBlock(self: *App, entry: usize, tool: usize, allow: bool, consume_once
     if (blk.status == .pending) {
         if (allow and !self.demo) {
             if (consume_once) consumeOnceForTool(self, name, args);
+            const started_ms = nowMs(self.io);
             const res = tools_mod.executeWithEnv(self.gpa, self.io, self.env, self.cwd, name, args);
+            const elapsed = nowMs(self.io) - started_ms;
+            blk.elapsed_ms = if (elapsed > 0) elapsed else 0;
             const sanitized = sanitizeToolOutput(self.gpa, res.output) catch null;
             self.gpa.free(blk.output);
             if (sanitized) |clean| {
@@ -4349,10 +4403,11 @@ fn offAt(self: *const App, col: i32, li: usize) usize {
     const vl = self.lay.lines.items[li];
     if (!vl.kind.selectable()) return 0;
     const text = vl.text;
-    const boxed = vl.kind.boxed();
-    const w: i32 = @intCast(self.lay.width);
-    const x0: i32 = if (boxed) 2 else 0;
-    const cw: i32 = if (boxed) w - 4 else w;
+    const margin: i32 = @intCast(self.lay.margin);
+    const content_w: i32 = @intCast(self.lay.content_w);
+    const inset: i32 = if (vl.kind == .user_line) 2 else 0;
+    const x0: i32 = margin + inset;
+    const cw: i32 = @max(content_w - inset, 0);
     if (col <= x0) return 0;
     const target = col - x0;
     if (target >= cw) return text.len;
@@ -4524,7 +4579,7 @@ fn handleMouse(
 
     if (m.type == .press and m.button == .left) {
         // Strength label in the header cycles reasoning effort.
-        if (row == 1 and col >= lay.strength_x0 and col < lay.strength_x1) {
+        if (row == 0 and col >= lay.strength_x0 and col < lay.strength_x1) {
             cycleStrength(self);
             return;
         }

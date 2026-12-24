@@ -7,7 +7,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
-pub const Flags = packed struct(u8) {
+pub const Flags = packed struct(u16) {
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
@@ -16,6 +16,10 @@ pub const Flags = packed struct(u8) {
     link: bool = false,
     accent: bool = false,
     strike: bool = false,
+    success: bool = false,
+    err: bool = false,
+    muted: bool = false,
+    _padding: u5 = 0,
 };
 
 pub const Span = struct {
@@ -45,11 +49,11 @@ pub const Line = struct {
 };
 
 fn hasAny(f: Flags) bool {
-    return @as(u8, @bitCast(f)) != 0;
+    return @as(u16, @bitCast(f)) != 0;
 }
 
 fn mergeFlags(a: Flags, b: Flags) Flags {
-    return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
+    return @bitCast(@as(u16, @bitCast(a)) | @as(u16, @bitCast(b)));
 }
 
 fn swidth(s: []const u8, method: vaxis.gwidth.Method) usize {
@@ -97,7 +101,7 @@ fn appendStyled(
     const end = text.items.len;
     if (spans.items.len > 0) {
         const last = &spans.items[spans.items.len - 1];
-        if (last.end == start and @as(u8, @bitCast(last.flags)) == @as(u8, @bitCast(flags))) {
+        if (last.end == start and @as(u16, @bitCast(last.flags)) == @as(u16, @bitCast(flags))) {
             last.end = end;
             return;
         }
@@ -857,9 +861,9 @@ fn renderTable(
         }
     }
 
-    var gap: []const u8 = " │ ";
-    var gap_w: usize = 3;
-    if (width < ncols * 4 + (ncols - 1) * 3) {
+    var gap: []const u8 = "  ";
+    var gap_w: usize = 2;
+    if (width < ncols * 4 + (ncols - 1) * 2) {
         gap = " ";
         gap_w = 1;
     }
@@ -918,6 +922,13 @@ fn renderTable(
                         .flags = sp.flags,
                     });
                 }
+                if (ri > 0 and c == 0 and part.text.len > 0) {
+                    try spans.append(a, .{
+                        .start = col_start,
+                        .end = col_start + part.text.len,
+                        .flags = .{ .code = true },
+                    });
+                }
                 try appendSpaces(a, &buf, right);
             }
             const text = try buf.toOwnedSlice(a);
@@ -925,7 +936,7 @@ fn renderTable(
             if (ri == 0 and text.len > 0) {
                 var all: std.ArrayList(Span) = .empty;
                 try all.appendSlice(a, line_spans);
-                try all.append(a, .{ .start = 0, .end = text.len, .flags = .{ .bold = true } });
+                try all.append(a, .{ .start = 0, .end = text.len, .flags = .{ .bold = true, .muted = true } });
                 line_spans = try all.toOwnedSlice(a);
             }
             try out.append(a, .{ .text = text, .kind = .table, .spans = line_spans });
@@ -933,9 +944,7 @@ fn renderTable(
         if (ri == 0) {
             var sbuf: std.ArrayList(u8) = .empty;
             for (0..ncols) |c| {
-                if (c > 0) {
-                    try sbuf.appendSlice(a, if (gap_w == 1) "─" else "─┼─");
-                }
+                if (c > 0) try appendSpaces(a, &sbuf, gap_w);
                 var k: usize = 0;
                 while (k < col_w[c]) : (k += 1) try sbuf.appendSlice(a, "─");
             }
@@ -981,7 +990,7 @@ pub fn render(
                 try out.append(a, .{
                     .text = label,
                     .kind = .quote,
-                    .spans = try a.dupe(Span, &.{.{ .start = 0, .end = label.len, .flags = .{ .dim = true } }}),
+                    .spans = try a.dupe(Span, &.{.{ .start = 0, .end = label.len, .flags = .{ .muted = true } }}),
                 });
             }
             i += 1;
@@ -1004,7 +1013,7 @@ pub fn render(
                     code_inline,
                     "│ ",
                     "│ ",
-                    .{ .accent = true, .dim = true },
+                    .{ .accent = true },
                     width,
                     .code,
                     method,
@@ -1019,9 +1028,7 @@ pub fn render(
         if (headingLevel(line)) |level| {
             try addSpacer(a, &out);
             const content_text = headingText(line, level);
-            var flags: Flags = .{ .bold = true };
-            if (level <= 2) flags.accent = true;
-            if (level == 1) flags.underline = true;
+            const flags: Flags = .{ .bold = true, .accent = true };
             const inl = try parseInlineBase(a, content_text, flags);
             try appendWrapped(a, &out, inl, "", "", .{}, width, .heading, method);
             prev_was_list = false;
@@ -1085,7 +1092,7 @@ pub fn render(
         if (try parseListMarker(a, line)) |item| {
             if (!prev_was_list) try addSpacer(a, &out);
             const inl = try parseInline(a, item.content);
-            try appendWrapped(a, &out, inl, item.prefix, item.cont, .{}, width, .paragraph, method);
+            try appendWrapped(a, &out, inl, item.prefix, item.cont, .{ .accent = true }, width, .paragraph, method);
             prev_was_list = true;
             last_list_cont = item.cont;
             i += 1;
@@ -1207,10 +1214,12 @@ test "table aligns columns and keeps header styling" {
     const lines = try render(a, 40, md, .unicode);
     try std.testing.expect(lines.len >= 4);
     try std.testing.expectEqual(Kind.table, lines[0].kind);
-    try std.testing.expectEqualStrings("Name │ Count", std.mem.trimEnd(u8, lines[0].text, " "));
-    try std.testing.expect(std.mem.indexOf(u8, lines[0].text, "│") != null);
-    try std.testing.expect(std.mem.endsWith(u8, lines[2].text, "│    12"));
-    try std.testing.expect(std.mem.endsWith(u8, lines[3].text, "│     3"));
+    try std.testing.expectEqualStrings("Name  Count", std.mem.trimEnd(u8, lines[0].text, " "));
+    try std.testing.expect(std.mem.indexOf(u8, lines[0].text, "│") == null);
+    try std.testing.expectEqual(Kind.rule, lines[1].kind);
+    try std.testing.expectEqualStrings("────  ─────", lines[1].text);
+    try std.testing.expectEqualStrings("a        12", lines[2].text);
+    try std.testing.expectEqualStrings("b         3", lines[3].text);
 }
 
 test "partial fenced code renders while streaming" {

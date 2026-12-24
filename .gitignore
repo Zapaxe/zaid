@@ -5,6 +5,7 @@ zig-pkg/
 __pycache__/
 
 uploads/
+artifacts/
 
 *.tmp
 .DS_Store
