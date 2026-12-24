@@ -251,6 +251,22 @@ class Handler(BaseHTTPRequestHandler):
             reply_parts.append(f"I remember earlier you said: \"{user_texts[0][:50]}\". ")
         if "long" in last:
             reply_parts = [f"Line {i}: " + "word " * 8 + "\n" for i in range(1, 40)]
+        if "markdown-demo" in last:
+            reply_parts = [
+                "# Demo Title\n\n"
+                "This has **bold**, *italic*, `inline code`, and a [link](https://example.com).\n\n"
+                "## Steps\n"
+                "- first\n"
+                "- second\n\n"
+                "> quoted note\n\n"
+                "| Name | Value |\n"
+                "|:-----|------:|\n"
+                "| alpha | 42 |\n"
+                "| beta | 7 |\n\n"
+                "```zig\n"
+                "const answer = 42;\n"
+                "```\n"
+            ]
         if compacting:
             reply_parts = [_compaction_summary(last)]
             reasoning_parts = ["Summarizing earlier conversation."]
@@ -374,6 +390,27 @@ def _tool_calls_for(text):
     m = re.search(r"\bexecute\s*::\s*(.+)", text, re.I | re.S)
     if m:
         return [("execute", {"code": m.group(1).strip()})]
+    m = re.search(r"\bask_multi\b", text, re.I)
+    if m:
+        return [("ask_user", {"questions": [
+            {"question": "Which colors?", "options": ["Red", "Blue", "Green"], "multi_select": True},
+            {"question": "Any notes?", "required": False},
+        ]})]
+    m = re.search(r"\bask_optional\b", text, re.I)
+    if m:
+        return [("ask_user", {"question": "Optional question?", "options": ["Yes", "No"], "required": False})]
+    m = re.search(r"\bask_bad_multi\b", text, re.I)
+    if m:
+        return [("ask_user", {"questions": [{"question": "Q1"}, {"question": "Q2"}], "question": "conflict"})]
+    m = re.search(r"\bpropose_plan\s*::\s*(.+)", text, re.I | re.S)
+    if m:
+        return [("propose_plan", {"plan": m.group(1).strip(), "files": ["src/app.zig"]})]
+    m = re.search(r"\bmulti_write\s+(\S+)\s+(\S+)", text, re.I)
+    if m:
+        return [
+            ("write_file", {"path": m.group(1), "content": "one\n"}),
+            ("write_file", {"path": m.group(2), "content": "two\n"}),
+        ]
     m = re.search(r"\bask_bad\s+(.+)", text, re.I | re.S)
     if m:
         return [("ask_user", {"question": m.group(1).strip(), "options": "not-a-list"})]

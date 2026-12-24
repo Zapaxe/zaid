@@ -5,10 +5,12 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const config = @import("config.zig");
+const markdown = @import("markdown.zig");
 
 pub const SelSpan = struct { start: usize, end: usize };
 
 pub const accent = vaxis.Color{ .rgb = .{ 0x22, 0xD3, 0xEE } };
+pub const code_color = vaxis.Color{ .rgb = .{ 0xE5, 0xC0, 0x7B } };
 pub const sel_style: vaxis.Cell.Style = .{ .bg = accent, .fg = .{ .rgb = .{ 0, 0, 0 } } };
 pub const accent_fg: vaxis.Cell.Style = .{ .fg = accent };
 pub const dim_style: vaxis.Cell.Style = .{ .dim = true };
@@ -18,7 +20,7 @@ pub fn swidth(s: []const u8, method: vaxis.gwidth.Method) usize {
     return @intCast(vaxis.gwidth.gwidth(s, method));
 }
 
-pub const commands = [_][]const u8{ "/connect", "/models", "/strength", "/context", "/compact", "/sessions", "/new", "/exit" };
+pub const commands = [_][]const u8{ "/connect", "/models", "/strength", "/context", "/policy", "/plan", "/compact", "/sessions", "/new", "/exit" };
 
 // ---------------------------------------------------------------------------
 // Layout types
@@ -30,6 +32,7 @@ pub const VLine = struct {
     entry: usize = 0,
     tool: ?usize = null,
     marker: bool = false,
+    spans: []const markdown.Span = &.{},
 
     pub const Kind = enum {
         blank,
@@ -37,11 +40,15 @@ pub const VLine = struct {
         user_line,
         user_bottom,
         assistant,
-        tool_top,
-        tool_cmd,
+        md_heading,
+        md_code,
+        md_quote,
+        md_rule,
+        md_table,
+        tool_group,
+        tool_row,
         tool_out,
         tool_hint,
-        tool_bottom,
         dim,
         err,
         thought,
@@ -51,13 +58,13 @@ pub const VLine = struct {
 
         pub fn selectable(self: Kind) bool {
             return switch (self) {
-                .user_line, .assistant, .tool_cmd, .tool_out, .tool_hint, .dim, .err, .thought, .thought_text, .summary_text => true,
+                .user_line, .assistant, .md_heading, .md_code, .md_quote, .md_rule, .md_table, .tool_group, .tool_row, .tool_out, .tool_hint, .dim, .err, .thought, .thought_text, .summary_text => true,
                 else => false,
             };
         }
         pub fn boxed(self: Kind) bool {
             return switch (self) {
-                .user_line, .tool_cmd, .tool_out, .tool_hint => true,
+                .user_line => true,
                 else => false,
             };
         }
@@ -200,11 +207,231 @@ pub fn addBoxLine(lay: *Layout, width: u16, kind: VLine.Kind, entry: usize) !voi
     const text = switch (kind) {
         .user_top => try borderLine(a, width, "╭", "─", "╮"),
         .user_bottom => try borderLine(a, width, "╰", "─", "╯"),
-        .tool_top => try borderLine(a, width, "┌", "─", "┐"),
-        .tool_bottom => try borderLine(a, width, "└", "─", "┘"),
         else => unreachable,
     };
     try addLine(lay, text, kind, entry, null, false);
+}
+
+fn wrapIndentedLine(
+    lay: *Layout,
+    text: []const u8,
+    wrap_w: usize,
+    prefix: []const u8,
+    kind: VLine.Kind,
+    entry: usize,
+    tool: ?usize,
+    method: vaxis.gwidth.Method,
+) !void {
+    const a = lay.arena.allocator();
+    const prefix_w = swidth(prefix, method);
+    const width = @max(wrap_w -| prefix_w, 1);
+    if (text.len == 0) {
+        try addLine(lay, prefix, kind, entry, tool, false);
+        return;
+    }
+    var line_start: usize = 0;
+    var cur_w: usize = 0;
+    var last_end: usize = 0;
+    var first = true;
+    var it = vaxis.unicode.graphemeIterator(text);
+    while (it.next()) |g| {
+        const bytes = g.bytes(text);
+        const gw = swidth(bytes, method);
+        if (gw == 0) continue;
+        if (cur_w > 0 and cur_w + gw > width) {
+            const chunk = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, text[line_start..last_end] });
+            try addLine(lay, chunk, kind, entry, tool, false);
+            first = false;
+            line_start = g.start;
+            cur_w = 0;
+        }
+        cur_w += gw;
+        last_end = g.start + g.len;
+    }
+    if (last_end > line_start or first) {
+        const chunk = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, text[line_start..last_end] });
+        try addLine(lay, chunk, kind, entry, tool, false);
+    }
+}
+
+fn wrapParagraphIndent(
+    lay: *Layout,
+    text: []const u8,
+    wrap_w: usize,
+    prefix: []const u8,
+    kind: VLine.Kind,
+    entry: usize,
+    tool: ?usize,
+    method: vaxis.gwidth.Method,
+) !void {
+    if (std.mem.indexOfScalar(u8, text, '\n') == null) {
+        return wrapIndentedLine(lay, text, wrap_w, prefix, kind, entry, tool, method);
+    }
+    var start: usize = 0;
+    while (true) {
+        const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
+        const line = text[start .. nl orelse text.len];
+        try wrapIndentedLine(lay, line, wrap_w, prefix, kind, entry, tool, method);
+        if (nl) |i| start = i + 1 else break;
+    }
+}
+
+/// Human-readable tool name and compact argument summary for transcript rows.
+fn toolLabel(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "read_file")) return "read file";
+    if (std.mem.eql(u8, name, "write_file")) return "write file";
+    if (std.mem.eql(u8, name, "move_file")) return "move file";
+    if (std.mem.eql(u8, name, "list_dir")) return "list dir";
+    if (std.mem.eql(u8, name, "make_dir")) return "make dir";
+    if (std.mem.eql(u8, name, "update_state")) return "update state";
+    if (std.mem.eql(u8, name, "ask_user")) return "ask user";
+    if (std.mem.eql(u8, name, "propose_plan")) return "propose plan";
+    return name;
+}
+
+fn toolGroupLabel(a: std.mem.Allocator, name: []const u8, n: usize) ![]const u8 {
+    if (std.mem.eql(u8, name, "read_file")) return std.fmt.allocPrint(a, "read {d} files", .{n});
+    if (std.mem.eql(u8, name, "write_file")) return std.fmt.allocPrint(a, "write {d} files", .{n});
+    if (std.mem.eql(u8, name, "move_file")) return std.fmt.allocPrint(a, "move {d} files", .{n});
+    if (std.mem.eql(u8, name, "list_dir")) return std.fmt.allocPrint(a, "list {d} dirs", .{n});
+    if (std.mem.eql(u8, name, "make_dir")) return std.fmt.allocPrint(a, "make {d} dirs", .{n});
+    if (std.mem.eql(u8, name, "glob")) return std.fmt.allocPrint(a, "glob {d} patterns", .{n});
+    if (std.mem.eql(u8, name, "grep")) return std.fmt.allocPrint(a, "grep {d} patterns", .{n});
+    if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) return std.fmt.allocPrint(a, "run {d} commands", .{n});
+    if (std.mem.eql(u8, name, "execute")) return std.fmt.allocPrint(a, "run {d} snippets", .{n});
+    if (std.mem.eql(u8, name, "webfetch")) return std.fmt.allocPrint(a, "fetch {d} URLs", .{n});
+    if (std.mem.eql(u8, name, "permissions")) return std.fmt.allocPrint(a, "request {d} folder permissions", .{n});
+    if (std.mem.eql(u8, name, "ask_user")) return std.fmt.allocPrint(a, "ask {d} questions", .{n});
+    if (std.mem.eql(u8, name, "propose_plan")) return std.fmt.allocPrint(a, "propose {d} plans", .{n});
+    if (std.mem.eql(u8, name, "update_state")) return std.fmt.allocPrint(a, "update state {d} times", .{n});
+    return std.fmt.allocPrint(a, "{s} ×{d}", .{ toolLabel(name), n });
+}
+
+fn jsonFieldForTool(obj: std.json.ObjectMap, keys: []const []const u8) ?[]const u8 {
+    for (keys) |k| {
+        if (obj.get(k)) |v| {
+            if (v == .string) return v.string;
+        }
+    }
+    return null;
+}
+
+fn toolArgSummary(a: std.mem.Allocator, name: []const u8, args: []const u8) ![]const u8 {
+    if (args.len == 0 or std.mem.eql(u8, args, "{}")) return "";
+    // The layout arena owns the parse tree for the frame, so field slices stay
+    // valid while rows are built.
+    const parsed = std.json.parseFromSlice(std.json.Value, a, args, .{}) catch return args;
+    if (parsed.value != .object) return args;
+    const obj = parsed.value.object;
+    if (std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "write_file") or
+        std.mem.eql(u8, name, "list_dir") or std.mem.eql(u8, name, "make_dir"))
+    {
+        return jsonFieldForTool(obj, &.{"path"}) orelse args;
+    }
+    if (std.mem.eql(u8, name, "move_file")) {
+        const from = jsonFieldForTool(obj, &.{ "from", "source", "src" }) orelse "?";
+        const to = jsonFieldForTool(obj, &.{ "to", "destination", "dest" }) orelse "?";
+        return std.fmt.allocPrint(a, "{s} → {s}", .{ from, to });
+    }
+    if (std.mem.eql(u8, name, "glob")) {
+        const pat = jsonFieldForTool(obj, &.{"pattern"}) orelse return args;
+        if (jsonFieldForTool(obj, &.{"path"})) |path| {
+            if (!std.mem.eql(u8, path, ".")) return std.fmt.allocPrint(a, "{s} in {s}", .{ pat, path });
+        }
+        return pat;
+    }
+    if (std.mem.eql(u8, name, "grep")) {
+        const pat = jsonFieldForTool(obj, &.{"pattern"}) orelse return args;
+        if (jsonFieldForTool(obj, &.{"path"})) |path| {
+            if (!std.mem.eql(u8, path, ".")) return std.fmt.allocPrint(a, "\"{s}\" in {s}", .{ pat, path });
+        }
+        return std.fmt.allocPrint(a, "\"{s}\"", .{pat});
+    }
+    if (std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "bash")) {
+        return jsonFieldForTool(obj, &.{"command"}) orelse args;
+    }
+    if (std.mem.eql(u8, name, "webfetch")) {
+        return jsonFieldForTool(obj, &.{"url"}) orelse args;
+    }
+    if (std.mem.eql(u8, name, "execute")) {
+        if (jsonFieldForTool(obj, &.{"code"})) |code| {
+            const trimmed = std.mem.trim(u8, code, " \t\r\n");
+            const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+            return trimmed[0..end];
+        }
+        return args;
+    }
+    if (std.mem.eql(u8, name, "permissions")) {
+        if (obj.get("folders")) |fv| {
+            if (fv == .array and fv.array.items.len > 0) {
+                var out: std.ArrayList(u8) = .empty;
+                for (fv.array.items, 0..) |item, i| {
+                    if (item != .string) continue;
+                    if (out.items.len > 0) out.appendSlice(a, ", ") catch {};
+                    out.appendSlice(a, item.string) catch {};
+                    _ = i;
+                }
+                if (out.items.len > 0) return out.items;
+            }
+        }
+        return jsonFieldForTool(obj, &.{ "folder", "path" }) orelse args;
+    }
+    if (std.mem.eql(u8, name, "ask_user")) {
+        return jsonFieldForTool(obj, &.{ "question", "reason" }) orelse "question";
+    }
+    if (std.mem.eql(u8, name, "propose_plan")) {
+        if (jsonFieldForTool(obj, &.{"plan"})) |plan| {
+            const trimmed = std.mem.trim(u8, plan, " \t\r\n");
+            const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+            return trimmed[0..end];
+        }
+        return "plan";
+    }
+    return args;
+}
+
+fn toolRowText(a: std.mem.Allocator, name: []const u8, args: []const u8) ![]const u8 {
+    const label = toolLabel(name);
+    const summary = try toolArgSummary(a, name, args);
+    if (summary.len > 0) {
+        return std.fmt.allocPrint(a, "→ {s} ({s})", .{ label, summary });
+    }
+    return std.fmt.allocPrint(a, "→ {s}", .{label});
+}
+
+fn addToolDetails(
+    lay: *Layout,
+    a: std.mem.Allocator,
+    wrap_w: usize,
+    entry: usize,
+    ti: usize,
+    tool: anytype,
+    indent: []const u8,
+    method: vaxis.gwidth.Method,
+) !void {
+    const detail_indent = try std.fmt.allocPrint(a, "{s}  ", .{indent});
+    if (tool.args.len > 0 and !std.mem.eql(u8, tool.args, "{}")) {
+        const args_line = try std.fmt.allocPrint(a, "args: {s}", .{tool.args});
+        try wrapParagraphIndent(lay, args_line, wrap_w, detail_indent, .tool_hint, entry, ti, method);
+    }
+    if (tool.status != .done) {
+        const status_line = try std.fmt.allocPrint(a, "status: {s}", .{tool.status.label()});
+        try wrapParagraphIndent(lay, status_line, wrap_w, detail_indent, .tool_hint, entry, ti, method);
+    }
+    if (tool.output.len > 0) {
+        const trimmed_out = if (tool.output[tool.output.len - 1] == '\n')
+            tool.output[0 .. tool.output.len - 1]
+        else
+            tool.output;
+        var it = std.mem.splitScalar(u8, trimmed_out, '\n');
+        while (it.next()) |line| {
+            try wrapParagraphIndent(lay, line, wrap_w, detail_indent, .tool_out, entry, ti, method);
+        }
+    } else if (tool.status == .pending) {
+        try addLine(lay, try std.fmt.allocPrint(a, "{s}running…", .{detail_indent}), .tool_hint, entry, ti, false);
+    } else {
+        try addLine(lay, try std.fmt.allocPrint(a, "{s}(no output)", .{detail_indent}), .tool_hint, entry, ti, false);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,40 +500,64 @@ pub fn build(app: anytype, gpa: std.mem.Allocator, width: u16, height: u16, meth
                         try pushWrapped(&lay, msg.reasoning.items, inner_w, .thought_text, ei, null, false, method);
                     }
                 }
-                for (msg.tools.items, 0..) |tool, ti| {
-                    try addBoxLine(&lay, width, .tool_top, ei);
-                    const show_args = tool.args.len > 0 and !std.mem.eql(u8, tool.args, "{}");
-                    const cmd_full = if (show_args)
-                        try std.fmt.allocPrint(a, "$ {s} {s}", .{ tool.name, tool.args })
-                    else
-                        try std.fmt.allocPrint(a, "$ {s}", .{tool.name});
-                    try pushWrapped(&lay, cmd_full, inner_w, .tool_cmd, ei, ti, false, method);
-
-                    var out_lines: usize = 0;
-                    if (tool.output.len > 0) {
-                        var it = std.mem.splitScalar(u8, tool.output, '\n');
-                        while (it.next()) |_| out_lines += 1;
-                        // A trailing newline does not create an extra output line.
-                        if (tool.output[tool.output.len - 1] == '\n') out_lines -|= 1;
-                    }
-                    const show: usize = if (tool.expanded) out_lines else @min(out_lines, 2);
-                    if (show > 0) {
-                        var it = std.mem.splitScalar(u8, tool.output, '\n');
-                        var idx: usize = 0;
-                        while (it.next()) |line| : (idx += 1) {
-                            if (idx >= show) break;
-                            try pushWrapped(&lay, line, inner_w, .tool_out, ei, ti, false, method);
+                {
+                    var ti: usize = 0;
+                    while (ti < msg.tools.items.len) {
+                        const first_tool = msg.tools.items[ti];
+                        var group_end = ti + 1;
+                        while (group_end < msg.tools.items.len and
+                            std.mem.eql(u8, msg.tools.items[group_end].name, first_tool.name))
+                        {
+                            group_end += 1;
                         }
+                        const group_n = group_end - ti;
+                        if (group_n >= 2) {
+                            const group_label = try toolGroupLabel(a, first_tool.name, group_n);
+                            const group_line = try std.fmt.allocPrint(a, "→ {s}", .{group_label});
+                            try pushWrapped(&lay, group_line, cw, .tool_group, ei, ti, false, method);
+                            if (first_tool.group_open) {
+                                var gi = ti;
+                                while (gi < group_end) : (gi += 1) {
+                                    const tool = msg.tools.items[gi];
+                                    const row = try toolRowText(a, tool.name, tool.args);
+                                    try wrapParagraphIndent(&lay, row, cw, "  ", .tool_row, ei, gi, method);
+                                    if (tool.expanded) {
+                                        try addToolDetails(&lay, a, cw, ei, gi, tool, "  ", method);
+                                    }
+                                }
+                            }
+                        } else {
+                            const tool = first_tool;
+                            const row = try toolRowText(a, tool.name, tool.args);
+                            try wrapParagraphIndent(&lay, row, cw, "", .tool_row, ei, ti, method);
+                            if (tool.expanded) {
+                                try addToolDetails(&lay, a, cw, ei, ti, tool, "", method);
+                            }
+                        }
+                        ti = group_end;
                     }
-                    if (out_lines > 2) {
-                        const hint = if (tool.expanded) "click to collapse" else "click to expand";
-                        try addLine(&lay, hint, .tool_hint, ei, ti, false);
+                    if (msg.tools.items.len > 0) {
+                        try addLine(&lay, "", .blank, ei, null, false);
                     }
-                    try addBoxLine(&lay, width, .tool_bottom, ei);
-                    try addLine(&lay, "", .blank, ei, null, false);
                 }
                 if (content.len > 0 or msg.streaming) {
-                    try pushWrapped(&lay, content, cw, .assistant, ei, null, false, method);
+                    const md_lines = try markdown.render(a, cw, content, method);
+                    for (md_lines) |ml| {
+                        const vkind: VLine.Kind = switch (ml.kind) {
+                            .paragraph => .assistant,
+                            .heading => .md_heading,
+                            .code => .md_code,
+                            .quote => .md_quote,
+                            .rule => .md_rule,
+                            .table => .md_table,
+                        };
+                        try lay.lines.append(lay.gpa, .{
+                            .text = ml.text,
+                            .kind = vkind,
+                            .entry = ei,
+                            .spans = ml.spans,
+                        });
+                    }
                 }
                 if (!msg.streaming) {
                     if (msg.took_secs) |ts| {
@@ -436,9 +687,10 @@ pub fn build(app: anytype, gpa: std.mem.Allocator, width: u16, height: u16, meth
                 kind = .question;
                 const avail: u16 = if (lay.transcript_h > 2) lay.transcript_h - 2 else 4;
                 const inner_w_calc: usize = if (pw >= 4) pw - 4 else 1;
-                const q_lines = wrappedRowCount(q.question, inner_w_calc, method);
+                const item = q.currentConst();
+                const q_lines = wrappedRowCount(item.question, inner_w_calc, method);
                 const q_rows: usize = @min(@max(q_lines, 1), 4);
-                const total: usize = q.options.items.len + 1;
+                const total: usize = item.options.items.len + 1 + (if (item.required) @as(usize, 0) else 1);
                 const desired: u16 = @intCast(4 + q_rows + total);
                 ph = @min(desired, avail);
                 if (ph < 6) ph = @min(@as(u16, 6), avail);
@@ -524,24 +776,25 @@ pub fn build(app: anytype, gpa: std.mem.Allocator, width: u16, height: u16, meth
             },
             .question => {
                 const q = popup.question;
+                const item = q.currentConst();
                 const inner_w_calc: usize = if (pw >= 4) pw - 4 else 1;
-                const q_lines = wrappedRowCount(q.question, inner_w_calc, method);
+                const q_lines = wrappedRowCount(item.question, inner_w_calc, method);
                 var q_rows: u16 = @intCast(@min(@max(q_lines, 1), 4));
                 const max_q: u16 = if (ph > 5) ph - 5 else 0;
                 if (q_rows > max_q) q_rows = max_q;
-                const total = q.options.items.len + 1;
+                const total = item.options.items.len + 1 + (if (item.required) @as(usize, 0) else 1);
                 pg.list_y = py + 2 + q_rows;
                 const list_area: u16 = ph -| 4 -| q_rows;
                 pg.list_h = @min(list_area, @as(u16, @intCast(total)));
                 pg.count = total;
                 const sel = @min(q.selected, total - 1);
                 pg.first = if (pg.list_h > 0 and sel >= pg.list_h) sel - pg.list_h + 1 else 0;
-                if (q.typing and q.options.items.len >= pg.first) {
-                    const custom_row = q.options.items.len - pg.first;
+                if (q.typing and item.options.items.len >= pg.first) {
+                    const custom_row = item.options.items.len - pg.first;
                     if (custom_row < pg.list_h) {
                         const row = pg.list_y + @as(u16, @intCast(custom_row));
                         const pos = cursorPos(q.custom.buf.items, q.custom.cursor, method);
-                        const prefix_w: usize = if (q.options.items.len > 0) 3 else 0;
+                        const prefix_w: usize = if (item.options.items.len > 0) 3 else 0;
                         const field_w: usize = if (inner_w_calc > prefix_w) inner_w_calc - prefix_w else 1;
                         const shown_off = satSub(pos.col, field_w - 1);
                         const x = @min(@as(usize, px + 2) + prefix_w + (pos.col - shown_off), cw - 1);
@@ -602,7 +855,32 @@ fn wrappedRowCount(text: []const u8, wrap_w: usize, method: vaxis.gwidth.Method)
 // Draw
 // ---------------------------------------------------------------------------
 
-fn drawText(win: vaxis.Window, x0: u16, y: u16, max_w: u16, text: []const u8, style: vaxis.Cell.Style, sel: ?SelSpan) void {
+fn applyMdFlags(base: vaxis.Cell.Style, flags: markdown.Flags) vaxis.Cell.Style {
+    var st = base;
+    if (flags.bold) st.bold = true;
+    if (flags.dim) st.dim = true;
+    if (flags.italic) st.italic = true;
+    if (flags.underline) st.ul_style = .single;
+    if (flags.strike) st.strikethrough = true;
+    if (flags.accent) st.fg = accent;
+    if (flags.code) st.fg = code_color;
+    if (flags.link) {
+        st.fg = accent;
+        st.ul_style = .single;
+    }
+    return st;
+}
+
+fn drawTextStyled(
+    win: vaxis.Window,
+    x0: u16,
+    y: u16,
+    max_w: u16,
+    text: []const u8,
+    style: vaxis.Cell.Style,
+    spans: []const markdown.Span,
+    sel: ?SelSpan,
+) void {
     if (y >= win.height or x0 >= win.width or max_w == 0) return;
     const limit = @min(max_w, win.width - x0);
     var it = vaxis.unicode.graphemeIterator(text);
@@ -614,6 +892,9 @@ fn drawText(win: vaxis.Window, x0: u16, y: u16, max_w: u16, text: []const u8, st
         if (w == 0) continue;
         if (cx + w > limit) break;
         var st = style;
+        for (spans) |sp| {
+            if (g.start >= sp.start and g.start < sp.end) st = applyMdFlags(st, sp.flags);
+        }
         if (sel) |s| {
             if (g.start >= s.start and g.start < s.end) st = sel_style;
         }
@@ -623,6 +904,10 @@ fn drawText(win: vaxis.Window, x0: u16, y: u16, max_w: u16, text: []const u8, st
         });
         cx += w;
     }
+}
+
+fn drawText(win: vaxis.Window, x0: u16, y: u16, max_w: u16, text: []const u8, style: vaxis.Cell.Style, sel: ?SelSpan) void {
+    drawTextStyled(win, x0, y, max_w, text, style, &.{}, sel);
 }
 
 fn putStr(win: vaxis.Window, x0: u16, y: u16, max_w: u16, text: []const u8, style: vaxis.Cell.Style) void {
@@ -716,7 +1001,8 @@ pub fn draw(app: anytype, lay: *Layout, win: vaxis.Window) void {
     {
         const model_label = if (app.config.model.len > 0) app.config.model else "no model";
         const strength_label = if (app.strength_na) "n/a" else app.config.strength.label();
-        const text = std.fmt.allocPrint(arena, " Zaid │ {s} │ strength: {s}", .{ model_label, strength_label }) catch "";
+        const plan_part: []const u8 = if (app.plan_mode) " │ PLAN" else "";
+        const text = std.fmt.allocPrint(arena, " Zaid │ {s} │ strength: {s} │ policy: {s}{s}", .{ model_label, strength_label, app.policy.label(), plan_part }) catch "";
         drawText(win, 0, 1, width, text, .{}, null);
     }
     drawHLine(win, 2, 0, width, "╰", "─", "╯", .{});
@@ -742,6 +1028,10 @@ pub fn draw(app: anytype, lay: *Layout, win: vaxis.Window) void {
             };
             const style: vaxis.Cell.Style = switch (vl.kind) {
                 .tool_hint, .dim, .thought, .thought_text => dim_style,
+                .md_code => .{ .fg = code_color },
+                .md_quote, .md_rule => dim_style,
+                .md_heading => bold_style,
+                .tool_group => bold_style,
                 .err => bold_style,
                 .summary_head => accent_fg,
                 else => .{},
@@ -750,19 +1040,20 @@ pub fn draw(app: anytype, lay: *Layout, win: vaxis.Window) void {
                 .blank => {},
                 .user_top => drawHLine(win, y, 0, width, "╭", "─", "╮", .{}),
                 .user_bottom => drawHLine(win, y, 0, width, "╰", "─", "╯", .{}),
-                .tool_top => drawHLine(win, y, 0, width, "┌", "─", "┐", .{}),
-                .tool_bottom => drawHLine(win, y, 0, width, "└", "─", "┘", .{}),
-                .user_line, .tool_cmd, .tool_out, .tool_hint => {
+                .user_line => {
                     putStr(win, 0, y, 1, "│", .{});
                     if (width >= 2) putStr(win, width - 1, y, 1, "│", .{});
                     const cw: u16 = if (width >= 4) width - 4 else 0;
-                    drawText(win, 2, y, cw, vl.text, style, sel);
+                    drawTextStyled(win, 2, y, cw, vl.text, style, vl.spans, sel);
                     if (vl.marker and width >= 6) {
                         putStr(win, width - 2, y, 1, "◀", accent_fg);
                     }
                 },
-                .assistant, .dim, .err, .thought, .thought_text, .summary_head, .summary_text => {
-                    drawText(win, 0, y, width, vl.text, style, sel);
+                .tool_group, .tool_row, .tool_out, .tool_hint => {
+                    drawTextStyled(win, 0, y, width, vl.text, style, vl.spans, sel);
+                },
+                .assistant, .md_heading, .md_code, .md_quote, .md_rule, .md_table, .dim, .err, .thought, .thought_text, .summary_head, .summary_text => {
+                    drawTextStyled(win, 0, y, width, vl.text, style, vl.spans, sel);
                 },
             }
         }
@@ -1171,12 +1462,21 @@ fn drawPopup(app: anytype, lay: *Layout, win: vaxis.Window, popup: anytype, g: P
             if (g.y + g.h >= 2) putStr(win, inner_x, g.y + g.h - 2, inner_w, "↑↓ select · Enter resume · Esc close", dim_style);
         },
         .approval => |a| {
-            const title = std.fmt.allocPrint(arena, "Allow tool: {s}", .{a.name}) catch "Allow tool?";
+            const title = if (a.is_plan)
+                std.fmt.allocPrint(arena, "Approve plan: {s}", .{a.name}) catch "Approve plan?"
+            else
+                std.fmt.allocPrint(arena, "Allow tool: {s}", .{a.name}) catch "Allow tool?";
             putStr(win, inner_x, g.y + 1, inner_w, title, bold_style);
-            putStr(win, inner_x, g.y + 2, inner_w, "The model wants to run this tool in this folder.", dim_style);
+            putStr(win, inner_x, g.y + 2, inner_w, if (a.is_plan)
+                "Approving unlocks edit tools and turns plan mode off."
+            else
+                "The model wants to run this tool in this folder.", dim_style);
             const args_rows: u16 = if (g.h > 5) g.h - 5 else 1;
-            putWrappedText(win, inner_x, g.y + 3, inner_w, args_rows, a.args, .{}, app.method);
-            if (g.y + g.h >= 2) putStr(win, inner_x, g.y + g.h - 2, inner_w, "Enter/y allow · n/Esc deny", dim_style);
+            putWrappedText(win, inner_x, g.y + 3, inner_w, args_rows, a.plan_text orelse a.args, .{}, app.method);
+            if (g.y + g.h >= 2) putStr(win, inner_x, g.y + g.h - 2, inner_w, if (a.is_plan)
+                "Enter/y approve · n/Esc keep planning"
+            else
+                "Enter/y allow · a allow all · n/Esc deny", dim_style);
         },
         .permissions => |p| {
             putStr(win, inner_x, g.y + 1, inner_w, "Folder permission", bold_style);
@@ -1236,62 +1536,88 @@ fn drawPopup(app: anytype, lay: *Layout, win: vaxis.Window, popup: anytype, g: P
             }
         },
         .question => |q| {
-            putStr(win, inner_x, g.y + 1, inner_w, "Question from the model", bold_style);
+            const item = q.currentConst();
+            const title = if (q.args.questions.items.len > 1)
+                std.fmt.allocPrint(arena, "Question {d}/{d} from the model", .{ q.index + 1, q.args.questions.items.len }) catch "Question from the model"
+            else
+                "Question from the model";
+            putStr(win, inner_x, g.y + 1, inner_w, title, bold_style);
             const q_rows: u16 = if (g.list_y > g.y + 2) g.list_y - (g.y + 2) else 0;
             if (q_rows > 0) {
-                putWrappedText(win, inner_x, g.y + 2, inner_w, q_rows, q.question, .{}, app.method);
+                putWrappedText(win, inner_x, g.y + 2, inner_w, q_rows, item.question, .{}, app.method);
             }
-            const has_opts = q.options.items.len > 0;
+            const has_opts = item.options.items.len > 0;
             const custom_prefix_w: u16 = if (has_opts) 3 else 0;
+            const total = item.options.items.len + 1 + (if (item.required) @as(usize, 0) else 1);
             var row: u16 = 0;
             while (row < g.list_h) : (row += 1) {
                 const idx = g.first + row;
-                if (idx >= q.options.items.len + 1) break;
+                if (idx >= total) break;
                 const y = g.list_y + row;
                 const selected = idx == q.selected;
                 if (selected) fillRow(win, g.x + 1, y, g.w - 2, sel_style);
                 const st: vaxis.Cell.Style = if (selected) sel_style else .{};
-                if (idx < q.options.items.len) {
-                    const label = std.fmt.allocPrint(arena, "{c}. {s}", .{ @as(u8, @intCast('A' + idx)), q.options.items[idx] }) catch q.options.items[idx];
-                    putStr(win, inner_x, y, inner_w, label, st);
-                } else if (q.typing) {
-                    if (has_opts) {
-                        const prefix = std.fmt.allocPrint(arena, "{c}. ", .{@as(u8, @intCast('A' + q.options.items.len))}) catch "  ";
-                        putStr(win, inner_x, y, custom_prefix_w, prefix, st);
-                    }
-                    const start_x = inner_x + custom_prefix_w;
-                    const field_w: u16 = inner_w -| custom_prefix_w;
-                    const value = q.custom.buf.items;
-                    if (value.len == 0) {
-                        putStr(win, start_x, y, field_w, "Type your own answer…", st);
+                const letter: u8 = @intCast('A' + idx);
+                if (idx < item.options.items.len) {
+                    if (item.multi_select) {
+                        const checked = idx < q.checks.items.len and q.checks.items[idx];
+                        const label = std.fmt.allocPrint(arena, "[{s}] {c}. {s}", .{ if (checked) "x" else " ", letter, item.options.items[idx] }) catch item.options.items[idx];
+                        putStr(win, inner_x, y, inner_w, label, st);
                     } else {
-                        const pos = cursorPos(value, q.custom.cursor, app.method);
-                        const off = satSub(pos.col, field_w -| 1);
-                        var shown = value;
-                        if (off > 0) {
-                            var col: usize = 0;
-                            var it = vaxis.unicode.graphemeIterator(value);
-                            while (it.next()) |gr| {
-                                const w = swidth(gr.bytes(value), app.method);
-                                if (col >= off) {
-                                    shown = value[gr.start..];
-                                    break;
-                                }
-                                col += w;
-                            }
+                        const label = std.fmt.allocPrint(arena, "{c}. {s}", .{ letter, item.options.items[idx] }) catch item.options.items[idx];
+                        putStr(win, inner_x, y, inner_w, label, st);
+                    }
+                } else if (idx == item.options.items.len) {
+                    if (q.typing) {
+                        if (has_opts) {
+                            const prefix = std.fmt.allocPrint(arena, "{c}. ", .{letter}) catch "  ";
+                            putStr(win, inner_x, y, custom_prefix_w, prefix, st);
                         }
-                        putStr(win, start_x, y, field_w, shown, st);
+                        const start_x = inner_x + custom_prefix_w;
+                        const field_w: u16 = inner_w -| custom_prefix_w;
+                        const value = q.custom.buf.items;
+                        if (value.len == 0) {
+                            putStr(win, start_x, y, field_w, "Type your own answer…", st);
+                        } else {
+                            const pos = cursorPos(value, q.custom.cursor, app.method);
+                            const off = satSub(pos.col, field_w -| 1);
+                            var shown = value;
+                            if (off > 0) {
+                                var col: usize = 0;
+                                var it = vaxis.unicode.graphemeIterator(value);
+                                while (it.next()) |gr| {
+                                    const w = swidth(gr.bytes(value), app.method);
+                                    if (col >= off) {
+                                        shown = value[gr.start..];
+                                        break;
+                                    }
+                                    col += w;
+                                }
+                            }
+                            putStr(win, start_x, y, field_w, shown, st);
+                        }
+                    } else if (item.multi_select and q.custom_answer != null) {
+                        const label = std.fmt.allocPrint(arena, "{c}. Custom: {s}", .{ letter, q.custom_answer.? }) catch "Custom answer";
+                        putStr(win, inner_x, y, inner_w, label, st);
+                    } else {
+                        const text = if (has_opts)
+                            std.fmt.allocPrint(arena, "{c}. Type your own answer…", .{letter}) catch "Type your own answer…"
+                        else
+                            "Type your own answer…";
+                        putStr(win, inner_x, y, inner_w, text, if (selected) sel_style else dim_style);
                     }
                 } else {
-                    const text = if (has_opts)
-                        std.fmt.allocPrint(arena, "{c}. Type your own answer…", .{@as(u8, @intCast('A' + q.options.items.len))}) catch "Type your own answer…"
-                    else
-                        "Type your own answer…";
-                    putStr(win, inner_x, y, inner_w, text, if (selected) sel_style else dim_style);
+                    const label = std.fmt.allocPrint(arena, "{c}. Skip this question", .{letter}) catch "Skip this question";
+                    putStr(win, inner_x, y, inner_w, label, if (selected) sel_style else dim_style);
                 }
             }
             if (g.y + g.h >= 2 and g.y + g.h - 2 >= g.list_y + g.list_h) {
-                const hint = if (q.typing) "Type answer · Enter submit · Esc cancel" else "↑↓ select · Enter confirm · Esc cancel";
+                const hint = if (q.typing)
+                    if (item.multi_select) "Type answer · Enter add · Esc cancel" else "Type answer · Enter submit · Esc cancel"
+                else if (item.multi_select)
+                    "↑↓ move · Space toggle · Enter confirm · Esc cancel"
+                else
+                    "↑↓ select · Enter confirm · Esc cancel";
                 putStr(win, inner_x, g.y + g.h - 2, inner_w, hint, dim_style);
             }
         },
